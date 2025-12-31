@@ -2,8 +2,9 @@
 import { GoogleGenAI } from "@google/genai";
 import { ExchangeRates } from "../types";
 
-// Initialize using the mandatory named parameter and direct environment variable access
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+// Type assertion to satisfy the TypeScript compiler during build
+const apiKey = (process.env as any).API_KEY;
+const ai = new GoogleGenAI({ apiKey: apiKey });
 
 export const fetchExchangeRates = async (): Promise<ExchangeRates & { sources?: any[] }> => {
   try {
@@ -16,7 +17,6 @@ export const fetchExchangeRates = async (): Promise<ExchangeRates & { sources?: 
       }
     });
 
-    // Use .text property to retrieve content as per guidelines
     const data = JSON.parse(response.text || '{}');
     const sources = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
     
