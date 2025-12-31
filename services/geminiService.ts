@@ -1,26 +1,26 @@
+
 import { GoogleGenAI } from "@google/genai";
 import { ExchangeRates } from "../types";
 
-// Standard way to access injected env vars in Vite-built projects using define
-const apiKey = process.env.API_KEY;
-const ai = new GoogleGenAI({ apiKey: apiKey });
+// Always use the specified initialization pattern with the apiKey property
+const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
 
 export const fetchExchangeRates = async (): Promise<ExchangeRates & { sources?: any[] }> => {
   try {
-    if (!apiKey) {
-      throw new Error("API Key is missing. Please set API_KEY in environment variables.");
-    }
-
+    // Calling generateContent directly with model and prompt
     const response = await ai.models.generateContent({
       model: "gemini-3-flash-preview",
       contents: "Using Google Finance, find the current LIVE exchange rates for 1 USD to LKR and 1 EUR to LKR. Return the data strictly as JSON with keys 'usdToLkr' and 'eurToLkr'. Ensure values reflect the most recent real-time market data.",
       config: {
         tools: [{ googleSearch: {} }],
+        // Request JSON format for easier extraction
         responseMimeType: "application/json",
       }
     });
 
-    const data = JSON.parse(response.text || '{}');
+    // Access the .text property directly (not a method)
+    const jsonStr = response.text || '{}';
+    const data = JSON.parse(jsonStr);
     const sources = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
     
     return {

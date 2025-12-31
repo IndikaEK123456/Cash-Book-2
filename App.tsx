@@ -1,3 +1,4 @@
+
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { AppState, OutPartyEntry, Section2Entry, ExchangeRates, DailyRecord } from './types';
 import { fetchExchangeRates } from './services/geminiService';
@@ -6,43 +7,37 @@ import {
   Wifi, Zap, CheckCircle2, History, ArrowRight,
   TrendingUp, FileText, Settings, Database, CloudSync, LayoutDashboard,
   ShieldCheck, RefreshCcw, ArrowDownCircle, ArrowUpCircle,
-  Loader2, Unlink
+  Loader2, Unlink, Tablet, Smartphone as IphoneIcon, MoreVertical, Menu
 } from 'lucide-react';
 import Peer, { DataConnection } from 'peerjs';
 
 const STORAGE_KEY = 'sbc_pro_vault_v3';
 const SYNC_KEY_STORAGE = 'sbc_sync_secret';
 
-/**
- * PeerJS ID constraints: alphanumeric, -, or _
- * Using strict lowercase alphanumeric and hyphen for maximum compatibility.
- */
-const sanitizeId = (id: string) => id.trim().toLowerCase().replace(/[^a-z0-9-]/g, '') || 'default-vault';
-
-const MIN_RECONNECT_DELAY = 2000;
-const MAX_RECONNECT_DELAY = 60000;
+// Strict sanitization for PeerJS IDs
+const sanitizeId = (id: string) => id.trim().toLowerCase().replace(/[^a-z0-9-]/g, '') || 'default-sbc-vault';
 
 const App: React.FC = () => {
-  const [deviceType, setDeviceType] = useState<'laptop' | 'mobile'>(
-    window.innerWidth < 768 ? 'mobile' : 'laptop'
-  );
+  // Device mode state: laptop, android, or iphone
+  const [uiMode, setUiMode] = useState<'laptop' | 'android' | 'iphone'>(() => {
+    const ua = navigator.userAgent.toLowerCase();
+    if (ua.includes('iphone')) return 'iphone';
+    if (ua.includes('android')) return 'android';
+    return window.innerWidth < 768 ? 'android' : 'laptop';
+  });
+
   const [exchangeRates, setExchangeRates] = useState<(ExchangeRates & { sources?: any[] }) | null>(null);
-  const [activeTab, setActiveTab] = useState<'entries' | 'history' | 'stats'>('entries');
+  const [activeTab, setActiveTab] = useState<'ledger' | 'archive' | 'stats'>('ledger');
   
   // Persistence & Sync
   const [syncKey, setSyncKey] = useState<string>(() => localStorage.getItem(SYNC_KEY_STORAGE) || '');
-  const [peerId, setPeerId] = useState<string>('');
   const [connections, setConnections] = useState<DataConnection[]>([]);
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(!localStorage.getItem(SYNC_KEY_STORAGE));
   const [selectedHistoryDate, setSelectedHistoryDate] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'error'>('disconnected');
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [reconnectDelay, setReconnectDelay] = useState(MIN_RECONNECT_DELAY);
-  const [nextAttemptIn, setNextAttemptIn] = useState<number>(0);
   
   const peerRef = useRef<Peer | null>(null);
   const reconnectTimeoutRef = useRef<any>(null);
-  const countdownIntervalRef = useRef<any>(null);
 
   const initialAppState: AppState = {
     outPartyEntries: [],
@@ -59,9 +54,9 @@ const App: React.FC = () => {
 
   const isViewOnly = !!selectedHistoryDate;
 
-  // Connection Attempt Logic
+  // PeerJS Connection Management
   const attemptConnection = useCallback((hostId: string) => {
-    if (!peerRef.current || deviceType !== 'mobile') return;
+    if (!peerRef.current || uiMode === 'laptop') return;
     
     setSyncStatus('connecting');
     const conn = peerRef.current.connect(hostId, { reliable: true });
@@ -69,126 +64,59 @@ const App: React.FC = () => {
     conn.on('open', () => {
       setConnections([conn]);
       setSyncStatus('connected');
-      setReconnectDelay(MIN_RECONNECT_DELAY); 
-      setNextAttemptIn(0);
-      setErrorMessage(null);
     });
     
     conn.on('data', (data: any) => {
       setState(data as AppState);
     });
     
-    conn.on('close', () => handleDisconnection(hostId));
-    conn.on('error', () => handleDisconnection(hostId));
-  }, [deviceType, syncStatus]);
-
-  const handleDisconnection = (hostId: string) => {
-    setConnections([]);
-    if (syncStatus === 'connected') {
+    conn.on('close', () => {
+      setConnections([]);
       setSyncStatus('disconnected');
-      scheduleReconnect(hostId);
-    }
-  };
-
-  const scheduleReconnect = (hostId: string) => {
-    if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
-    if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
-
-    const delay = reconnectDelay;
-    setReconnectDelay(prev => Math.min(prev * 1.5, MAX_RECONNECT_DELAY)); 
-    
-    let secondsLeft = Math.ceil(delay / 1000);
-    setNextAttemptIn(secondsLeft);
-
-    countdownIntervalRef.current = setInterval(() => {
-      secondsLeft -= 1;
-      setNextAttemptIn(secondsLeft);
-      if (secondsLeft <= 0) clearInterval(countdownIntervalRef.current);
-    }, 1000);
-
-    reconnectTimeoutRef.current = setTimeout(() => {
-      attemptConnection(hostId);
-    }, delay);
-  };
+    });
+  }, [uiMode]);
 
   const initPeer = useCallback((key: string) => {
     const cleanKey = sanitizeId(key);
-    if (!cleanKey) return;
-    
-    const hostId = `sbc-host-${cleanKey}`;
-    const clientId = `sbc-client-${cleanKey}-${Math.floor(Math.random() * 9999)}`;
-    const myId = deviceType === 'laptop' ? hostId : clientId;
+    const hostId = `sbc-vault-host-${cleanKey}`;
+    const myId = uiMode === 'laptop' ? hostId : `sbc-client-${cleanKey}-${Math.floor(Math.random() * 10000)}`;
 
     if (peerRef.current) peerRef.current.destroy();
 
     const peer = new Peer(myId);
     peerRef.current = peer;
 
-    peer.on('open', (id) => {
-      setPeerId(id);
-      setErrorMessage(null);
-      if (deviceType === 'mobile') {
-        attemptConnection(hostId);
-      } else {
-        setSyncStatus('disconnected');
-      }
+    peer.on('open', () => {
+      if (uiMode !== 'laptop') attemptConnection(hostId);
     });
 
     peer.on('connection', (conn) => {
-      setConnections(prev => [...prev.filter(p => p.peer !== conn.peer), conn]);
+      setConnections(prev => [...prev, conn]);
       setSyncStatus('connected');
       conn.on('open', () => conn.send(state));
       conn.on('data', (data: any) => setState(data as AppState));
-      conn.on('close', () => {
-        setConnections(prev => prev.filter(c => c.peer !== conn.peer));
-        if (connections.length <= 1) setSyncStatus('disconnected');
-      });
+      conn.on('close', () => setConnections(prev => prev.filter(c => c.peer !== conn.peer)));
     });
 
     peer.on('error', (err) => {
       console.error('Peer error:', err);
-      if (err.type === 'invalid-id') {
-        setSyncStatus('error');
-        setErrorMessage("Invalid sync key. Only letters and numbers allowed.");
+      if (err.type === 'peer-unavailable' && uiMode !== 'laptop') {
+        reconnectTimeoutRef.current = setTimeout(() => attemptConnection(hostId), 5000);
       }
     });
-  }, [deviceType, state, connections.length, attemptConnection]);
+  }, [uiMode, state, attemptConnection]);
 
   useEffect(() => {
     if (syncKey) initPeer(syncKey);
-    return () => {
-      clearTimeout(reconnectTimeoutRef.current);
-      clearInterval(countdownIntervalRef.current);
-    };
-  }, [syncKey, deviceType]);
-
-  useEffect(() => {
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible' && syncKey && deviceType === 'mobile' && syncStatus !== 'connected') {
-        setReconnectDelay(MIN_RECONNECT_DELAY);
-        attemptConnection(`sbc-host-${sanitizeId(syncKey)}`);
-      }
-    };
-    document.addEventListener('visibilitychange', handleVisibility);
-    return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [syncKey, deviceType, syncStatus, attemptConnection]);
+    return () => clearTimeout(reconnectTimeoutRef.current);
+  }, [syncKey, uiMode]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     if (connections.length > 0) {
-      connections.forEach(conn => { if (conn.open) conn.send(state); });
+      connections.forEach(conn => conn.open && conn.send(state));
     }
   }, [state, connections]);
-
-  const saveSyncKey = (val: string) => {
-    const clean = val.trim();
-    if (clean) {
-      setSyncKey(clean);
-      localStorage.setItem(SYNC_KEY_STORAGE, clean);
-      setIsSyncModalOpen(false);
-      setErrorMessage(null);
-    }
-  };
 
   useEffect(() => {
     const getRates = async () => {
@@ -196,39 +124,30 @@ const App: React.FC = () => {
       setExchangeRates(rates);
     };
     getRates();
-    const interval = setInterval(getRates, 300000);
+    const interval = setInterval(getRates, 600000);
     return () => clearInterval(interval);
   }, []);
 
-  const currentCalculations = useMemo(() => {
-    const outParty = state.outPartyEntries;
-    const section2 = state.section2Entries;
-    const prevBalance = state.finalBalanceFromPreviousDay;
+  const totals = useMemo(() => {
+    const opCash = state.outPartyEntries.reduce((s, e) => s + (Number(e.cash) || 0), 0);
+    const opCard = state.outPartyEntries.reduce((s, e) => s + (Number(e.card) || 0), 0);
+    const opPayPal = state.outPartyEntries.reduce((s, e) => s + (Number(e.paypal) || 0), 0);
 
-    const opCash = outParty.reduce((sum, e) => sum + Number(e.cash || 0), 0);
-    const opCard = outParty.reduce((sum, e) => sum + Number(e.card || 0), 0);
-    const opPayPal = outParty.reduce((sum, e) => sum + Number(e.paypal || 0), 0);
+    const s2CashIn = state.section2Entries.reduce((s, e) => s + (Number(e.cashIn) || 0), 0);
+    const s2CashOut = state.section2Entries.reduce((s, e) => s + (Number(e.cashOut) || 0), 0);
+    const s2Card = state.section2Entries.filter(e => e.isCard).reduce((s, e) => s + (Number(e.cashIn) || 0), 0);
+    const s2PayPal = state.section2Entries.filter(e => e.isPayPal).reduce((s, e) => s + (Number(e.cashIn) || 0), 0);
 
-    let s2RowAdj = 0;
-    section2.forEach(e => { if (e.isCard || e.isPayPal) s2RowAdj += Number(e.cashIn || 0); });
-
-    const s2CashIn = section2.reduce((sum, e) => sum + Number(e.cashIn || 0), 0);
-    const s2CashOut = section2.reduce((sum, e) => sum + Number(e.cashOut || 0), 0);
-    const s2Card = section2.filter(e => e.isCard).reduce((sum, e) => sum + Number(e.cashIn || 0), 0);
-    const s2PayPal = section2.filter(e => e.isPayPal).reduce((sum, e) => sum + Number(e.cashIn || 0), 0);
-
-    const totalIn = s2CashIn + opCash + opCard + opPayPal + prevBalance;
-    const totalOut = s2CashOut + opCard + opPayPal + s2RowAdj;
+    const totalIn = s2CashIn + opCash + opCard + opPayPal + state.finalBalanceFromPreviousDay;
+    const cardPayPalTotal = opCard + opPayPal + s2Card + s2PayPal;
     
+    // Updated property names to combinedCard and combinedPayPal to match DailyRecord interface
     return {
-      outPartyCash: opCash,
-      outPartyCard: opCard,
-      outPartyPayPal: opPayPal,
-      totalCashIn: totalIn,
-      totalCashOut: totalOut,
+      totalIn,
+      totalOut: s2CashOut + cardPayPalTotal,
+      drawerBalance: totalIn - (s2CashOut + cardPayPalTotal),
       combinedCard: opCard + s2Card,
-      combinedPayPal: opPayPal + s2PayPal,
-      drawerBalance: totalIn - totalOut
+      combinedPayPal: opPayPal + s2PayPal
     };
   }, [state]);
 
@@ -242,398 +161,289 @@ const App: React.FC = () => {
       outPartyEntries: state.outPartyEntries,
       section2Entries: state.section2Entries,
       openingBalance: state.finalBalanceFromPreviousDay,
-      totals: currentCalculations
+      // Map properties to satisfy union type of DailyRecord.totals
+      totals: { ...totals, totalCashIn: totals.totalIn, totalCashOut: totals.totalOut }
     };
-  }, [selectedHistoryDate, state, currentCalculations]);
+  }, [selectedHistoryDate, state, totals]);
 
-  const handleDayEnd = () => {
-    if (isViewOnly || !window.confirm("Safe End? Today's record will be archived and balance carried forward.")) return;
+  const handleEndDay = () => {
+    if (isViewOnly || !window.confirm("Archiving today's records. Continue?")) return;
     const record: DailyRecord = {
       date: state.currentDate,
       outPartyEntries: [...state.outPartyEntries],
       section2Entries: [...state.section2Entries],
       openingBalance: state.finalBalanceFromPreviousDay,
-      closingBalance: currentCalculations.drawerBalance,
-      totals: { ...currentCalculations }
+      closingBalance: totals.drawerBalance,
+      totals: { 
+        ...totals, 
+        totalCashIn: totals.totalIn, 
+        totalCashOut: totals.totalOut, 
+        outPartyCash: 0, 
+        outPartyCard: 0, 
+        outPartyPayPal: 0, 
+        combinedCard: totals.combinedCard, 
+        combinedPayPal: totals.combinedPayPal 
+      }
     };
     setState(prev => ({
       ...prev,
       history: [record, ...prev.history].slice(0, 100),
       outPartyEntries: [],
       section2Entries: [],
-      finalBalanceFromPreviousDay: currentCalculations.drawerBalance,
+      finalBalanceFromPreviousDay: totals.drawerBalance,
       currentDate: new Date().toISOString().split('T')[0]
     }));
   };
 
-  const updateOutParty = (id: string, field: keyof OutPartyEntry, value: any) => {
+  const updateEntry = (type: 'outParty' | 'section2', id: string, field: string, value: any) => {
     if (isViewOnly) return;
-    setState(prev => ({ ...prev, outPartyEntries: prev.outPartyEntries.map(e => e.id === id ? { ...e, [field]: value } : e) }));
-  };
-  const updateSection2 = (id: string, field: keyof Section2Entry, value: any) => {
-    if (isViewOnly) return;
-    setState(prev => ({ ...prev, section2Entries: prev.section2Entries.map(e => e.id === id ? { ...e, [field]: value } : e) }));
+    setState(prev => {
+      const key = type === 'outParty' ? 'outPartyEntries' : 'section2Entries';
+      return {
+        ...prev,
+        [key]: (prev[key] as any[]).map(e => e.id === id ? { ...e, [field]: value } : e)
+      };
+    });
   };
 
+  const isIOS = uiMode === 'iphone';
+  const isAndroid = uiMode === 'android';
+  const isLaptop = uiMode === 'laptop';
+
   return (
-    <div className={`min-h-screen flex flex-col ${deviceType === 'laptop' ? 'bg-[#f8fafc]' : 'bg-white'}`}>
+    <div className={`min-h-screen flex flex-col transition-colors duration-500 ${isLaptop ? 'bg-[#f1f5f9]' : 'bg-white'}`}>
       
-      {/* Sync Key Setup Modal */}
+      {/* Platform Simulator (For Demo/Dev) */}
+      <div className="fixed top-2 right-2 z-[300] hidden sm:flex bg-white/50 backdrop-blur rounded-full border border-slate-200 p-1">
+        <button onClick={() => setUiMode('laptop')} className={`p-2 rounded-full ${isLaptop ? 'bg-white shadow text-indigo-600' : 'text-slate-400'}`}><Monitor size={16} /></button>
+        <button onClick={() => setUiMode('android')} className={`p-2 rounded-full ${isAndroid ? 'bg-white shadow text-emerald-600' : 'text-slate-400'}`}><Smartphone size={16} /></button>
+        <button onClick={() => setUiMode('iphone')} className={`p-2 rounded-full ${isIOS ? 'bg-white shadow text-slate-900' : 'text-slate-400'}`}><IphoneIcon size={16} /></button>
+      </div>
+
+      {/* Sync Modal */}
       {isSyncModalOpen && (
-        <div className="fixed inset-0 z-[200] flex items-center justify-center p-6 bg-slate-900/60 backdrop-blur-xl animate-in fade-in duration-300">
-          <div className="bg-white rounded-[2.5rem] w-full max-w-sm p-8 shadow-2xl border border-white/40 text-center scale-up animate-in zoom-in-95 duration-300">
-            <div className="w-24 h-24 bg-indigo-600 rounded-[2rem] flex items-center justify-center mx-auto mb-8 text-white shadow-xl shadow-indigo-200">
-              <CloudSync size={44} />
-            </div>
-            <h3 className="text-3xl font-extrabold text-slate-900 mb-3 tracking-tight">Sync Vault</h3>
-            <p className="text-slate-500 text-sm mb-10 leading-relaxed">Enter your secret key (e.g. shivas123) to link all your devices together instantly.</p>
-            <div className="space-y-5">
-              <input 
-                autoFocus
-                type="text"
-                placeholder="Secret Key" 
-                className="w-full px-8 py-5 bg-slate-50 rounded-2xl border-2 border-slate-100 focus:border-indigo-500 focus:bg-white transition-all outline-none font-bold text-center uppercase tracking-widest"
-                onKeyDown={(e) => e.key === 'Enter' && saveSyncKey((e.target as HTMLInputElement).value)}
-                defaultValue={syncKey}
-              />
-              <button 
-                onClick={() => saveSyncKey((document.querySelector('input') as HTMLInputElement).value)}
-                className="w-full bg-slate-900 hover:bg-black text-white py-5 rounded-2xl font-bold shadow-2xl transition-all active:scale-95 flex items-center justify-center gap-3"
-              >
-                Connect Devices <ArrowRight size={20} />
-              </button>
-            </div>
-            {errorMessage && <p className="mt-4 text-rose-500 text-xs font-bold">{errorMessage}</p>}
+        <div className="fixed inset-0 z-[500] flex items-center justify-center p-6 bg-slate-900/60 backdrop-blur-md">
+          <div className="bg-white w-full max-w-sm rounded-[2.5rem] p-8 text-center shadow-2xl border border-white/20">
+            <div className="w-20 h-20 bg-indigo-600 rounded-3xl flex items-center justify-center text-white mx-auto mb-6 shadow-xl"><CloudSync size={40} /></div>
+            <h2 className="text-2xl font-black mb-2">Vault Sync</h2>
+            <p className="text-slate-500 text-sm mb-8 leading-relaxed">Enter your private secret key to link all devices instantly.</p>
+            <input 
+              type="text" 
+              placeholder="e.g. shivas-vault-pro"
+              className="w-full py-4 px-6 bg-slate-50 border-2 border-slate-100 rounded-2xl font-bold text-center outline-none focus:border-indigo-500 transition-all mb-4"
+              onKeyDown={e => e.key === 'Enter' && (setSyncKey(e.currentTarget.value), localStorage.setItem(SYNC_KEY_STORAGE, e.currentTarget.value), setIsSyncModalOpen(false))}
+            />
+            <button 
+              onClick={() => {
+                const val = (document.querySelector('input') as HTMLInputElement).value;
+                if(val) { setSyncKey(val); localStorage.setItem(SYNC_KEY_STORAGE, val); setIsSyncModalOpen(false); }
+              }}
+              className="w-full py-4 bg-slate-900 text-white rounded-2xl font-bold hover:bg-black transition-all active:scale-95"
+            >
+              Start Sync
+            </button>
           </div>
         </div>
       )}
 
-      {/* Header */}
-      <header className="glass border-b border-slate-200/50 px-4 md:px-10 py-5 sticky top-0 z-[100]">
-        <div className="max-w-7xl mx-auto flex justify-between items-center">
-          <div className="flex items-center gap-5">
-            <div className="relative">
-              <div className="w-14 h-14 bg-slate-900 rounded-[1.25rem] flex items-center justify-center text-white shadow-lg">
-                <Database size={28} />
-              </div>
-              <div className={`absolute -bottom-1 -right-1 w-5 h-5 rounded-full border-4 border-white flex items-center justify-center shadow-sm ${
-                syncStatus === 'connected' ? 'bg-emerald-500 status-pulse-green' : 
-                syncStatus === 'connecting' ? 'bg-amber-500 animate-pulse' : 'bg-slate-300'
-              }`}>
-                {syncStatus === 'connected' ? <CheckCircle2 size={10} className="text-white" /> : <Wifi size={10} className="text-white" />}
-              </div>
-            </div>
+      {/* HEADER: Dynamic per OS */}
+      <header className={`sticky top-0 z-[200] ${isIOS ? 'glass border-b border-slate-200/50' : isAndroid ? 'bg-indigo-700 text-white shadow-lg' : 'bg-white border-b border-slate-200'}`}>
+        <div className={`max-w-7xl mx-auto px-6 py-4 flex items-center justify-between ${isIOS ? 'pt-[max(1rem,env(safe-area-inset-top))]' : ''}`}>
+          <div className="flex items-center gap-4">
+            {isLaptop && <div className="p-2 bg-indigo-600 text-white rounded-xl shadow-lg shadow-indigo-200"><Database size={24} /></div>}
             <div>
-              <h1 className="text-2xl font-black text-slate-900 tracking-tight leading-none mb-1.5">SBC Vault</h1>
-              <div className="flex items-center gap-3">
-                <div className={`flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest ${
-                  syncStatus === 'connected' ? 'text-emerald-600' : 
-                  syncStatus === 'connecting' ? 'text-amber-600' : 'text-slate-400'
-                }`}>
-                  {syncStatus === 'connected' ? 'Live & Synced' : 
-                   syncStatus === 'connecting' ? `Retrying in ${nextAttemptIn}s...` : 'Offline'}
-                </div>
-                <span className="w-1 h-1 rounded-full bg-slate-200"></span>
-                <span className="text-[10px] font-black text-indigo-600 uppercase tracking-widest">{displayedData.date}</span>
+              <h1 className={`font-black tracking-tight leading-none ${isIOS ? 'text-xl' : isAndroid ? 'text-lg' : 'text-2xl'} ${isIOS ? 'text-slate-900' : ''}`}>SBC VAULT</h1>
+              <div className="flex items-center gap-2 mt-1">
+                <div className={`w-2 h-2 rounded-full ${syncStatus === 'connected' ? 'bg-emerald-500' : 'bg-rose-500 status-pulse'}`}></div>
+                <span className={`text-[10px] font-bold uppercase tracking-widest opacity-60`}>{syncStatus === 'connected' ? 'Synced' : 'Offline'}</span>
               </div>
             </div>
           </div>
-
-          <div className="flex items-center gap-4">
-            <div className="hidden sm:flex bg-slate-100 p-1 rounded-xl">
-              <button onClick={() => setDeviceType('laptop')} className={`p-2 rounded-lg transition-all ${deviceType === 'laptop' ? 'bg-white shadow-sm text-indigo-600' : 'text-slate-400'}`}><Monitor size={18} /></button>
-              <button onClick={() => setDeviceType('mobile')} className={`p-2 rounded-lg transition-all ${deviceType === 'mobile' ? 'bg-white shadow-sm text-indigo-600' : 'text-slate-400'}`}><Smartphone size={18} /></button>
-            </div>
-            <button onClick={() => setIsSyncModalOpen(true)} className="p-3 bg-white border border-slate-100 text-slate-500 rounded-xl hover:bg-slate-50 transition-all shadow-sm">
-              <Settings size={20} />
-            </button>
-            {!isViewOnly && deviceType === 'laptop' && (
-              <button onClick={handleDayEnd} className="bg-rose-500 text-white hover:bg-rose-600 px-6 py-3 rounded-xl font-bold text-sm flex items-center gap-2 shadow-lg shadow-rose-100 transition-all">
-                <RefreshCw size={16} /> End Day
+          <div className="flex items-center gap-3">
+            <span className={`px-4 py-1.5 rounded-full text-[10px] font-black uppercase tracking-tighter ${isAndroid ? 'bg-indigo-600' : 'bg-slate-100 text-slate-500'}`}>{displayedData.date}</span>
+            {isLaptop && !isViewOnly && (
+              <button onClick={handleEndDay} className="px-5 py-2.5 bg-rose-500 text-white font-bold rounded-xl text-xs hover:bg-rose-600 transition-all flex items-center gap-2">
+                <RefreshCcw size={14} /> End Day
               </button>
             )}
+            {!isLaptop && <button onClick={() => setIsSyncModalOpen(true)} className="p-2 opacity-70"><Settings size={20} /></button>}
           </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-7xl mx-auto w-full p-4 md:p-10 space-y-10 pb-36">
+      {/* MAIN CONTENT AREA */}
+      <main className={`flex-1 max-w-7xl mx-auto w-full p-4 md:p-10 space-y-8 ${isIOS ? 'pb-32' : 'pb-24'}`}>
         
-        {/* Status Indicators for Connectivity */}
-        {syncStatus !== 'connected' && (
-          <div className={`p-4 rounded-3xl border flex items-center justify-center gap-4 transition-all duration-500 ${
-            syncStatus === 'connecting' ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-slate-100 border-slate-200 text-slate-600'
-          }`}>
-             {syncStatus === 'connecting' ? <Loader2 size={18} className="animate-spin" /> : <Unlink size={18} />}
-             <span className="text-xs font-black uppercase tracking-widest">
-                {syncStatus === 'connecting' ? `Establishing Cloud Sync... Attempt in ${nextAttemptIn}s` : 'Host Disconnected - Using Local Vault Only'}
-             </span>
+        {/* TOP METRICS GRID */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className={`p-8 rounded-[2.5rem] relative overflow-hidden group transition-all duration-500 ${isAndroid ? 'bg-slate-900 text-white android-shadow' : 'bg-white border border-slate-100 ios-shadow'}`}>
+            <div className="absolute top-0 right-0 p-8 opacity-10 group-hover:scale-125 transition-transform"><ShieldCheck size={80} /></div>
+            <span className="text-[10px] font-black uppercase tracking-[0.2em] opacity-60 mb-2 block">Net Drawer Balance</span>
+            <div className={`text-4xl font-black ${isIOS ? 'text-slate-900' : ''}`}>Rs. {displayedData.totals.drawerBalance.toLocaleString()}</div>
           </div>
-        )}
-
-        {/* Market Rates Widget */}
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
-          <div className="md:col-span-2 bg-gradient-to-br from-slate-900 to-indigo-950 p-8 rounded-[2.5rem] shadow-2xl shadow-indigo-100 text-white flex justify-between items-center relative overflow-hidden group">
-            <div className="absolute inset-0 bg-black/5 opacity-10"></div>
-            <div className="relative z-10">
-              <div className="flex items-center gap-2 mb-2 opacity-60">
-                <ShieldCheck size={14} className="text-indigo-400" />
-                <span className="text-[10px] font-black uppercase tracking-[0.2em]">Net Drawer Balance</span>
-              </div>
-              <div className="text-4xl font-black tracking-tight">Rs. {displayedData.totals.drawerBalance.toLocaleString()}</div>
-            </div>
-            <div className="relative z-10 p-5 bg-white/10 backdrop-blur-md rounded-3xl border border-white/10 shadow-lg">
-              <Zap size={28} className="text-yellow-400" />
+          <div className="bg-white p-6 rounded-[2.2rem] border border-slate-50 shadow-sm flex items-center gap-5">
+            <div className="w-14 h-14 bg-emerald-50 text-emerald-600 rounded-2xl flex items-center justify-center"><TrendingUp size={24} /></div>
+            <div>
+              <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">USD Rate</span>
+              <p className="text-xl font-black text-slate-900">Rs. {exchangeRates?.usdToLkr || '310'}</p>
             </div>
           </div>
-          
-          <div className="bg-white p-7 rounded-[2rem] border border-slate-100 card-shadow flex flex-col justify-between hover:translate-y-[-4px] transition-transform">
-            <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-4">USD to LKR</span>
-            <div className="flex items-end justify-between">
-              <span className="text-2xl font-black text-slate-900 leading-none">Rs. {exchangeRates?.usdToLkr || '---'}</span>
-              <div className="w-10 h-10 bg-emerald-50 text-emerald-600 rounded-2xl flex items-center justify-center"><TrendingUp size={20} /></div>
-            </div>
-          </div>
-          
-          <div className="bg-white p-7 rounded-[2rem] border border-slate-100 card-shadow flex flex-col justify-between hover:translate-y-[-4px] transition-transform">
-            <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-4">EUR to LKR</span>
-            <div className="flex items-end justify-between">
-              <span className="text-2xl font-black text-slate-900 leading-none">Rs. {exchangeRates?.eurToLkr || '---'}</span>
-              <div className="w-10 h-10 bg-emerald-50 text-emerald-600 rounded-2xl flex items-center justify-center"><TrendingUp size={20} /></div>
+          <div className="bg-white p-6 rounded-[2.2rem] border border-slate-50 shadow-sm flex items-center gap-5">
+            <div className="w-14 h-14 bg-amber-50 text-amber-600 rounded-2xl flex items-center justify-center"><Zap size={24} /></div>
+            <div>
+              <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">EUR Rate</span>
+              <p className="text-xl font-black text-slate-900">Rs. {exchangeRates?.eurToLkr || '335'}</p>
             </div>
           </div>
         </div>
 
+        {/* View mode toggle or active section indicator */}
         {selectedHistoryDate && (
-          <div className="bg-indigo-600 p-5 rounded-[2rem] flex items-center justify-between text-white shadow-xl shadow-indigo-100 animate-in slide-in-from-left duration-500">
-            <div className="flex items-center gap-5">
-              <div className="w-14 h-14 bg-white/20 backdrop-blur-md rounded-2xl flex items-center justify-center"><History size={28} /></div>
-              <div>
-                <span className="text-[10px] font-black text-indigo-200 uppercase tracking-[0.2em] mb-1 block">Browsing Archive</span>
-                <p className="text-2xl font-black tracking-tight leading-none">{selectedHistoryDate}</p>
-              </div>
-            </div>
-            <button onClick={() => setSelectedHistoryDate(null)} className="px-6 py-3 bg-white text-indigo-600 rounded-2xl font-black text-sm shadow-xl transition-all">Back to Live</button>
+          <div className="bg-indigo-600 p-4 rounded-3xl flex items-center justify-between text-white shadow-xl">
+             <div className="flex items-center gap-4">
+               <History size={20} />
+               <p className="font-bold text-sm uppercase tracking-widest">Archive Mode: {selectedHistoryDate}</p>
+             </div>
+             <button onClick={() => setSelectedHistoryDate(null)} className="px-4 py-2 bg-white text-indigo-600 rounded-xl font-black text-[10px]">Back to Live</button>
           </div>
         )}
 
-        <div className={`grid grid-cols-1 ${deviceType === 'laptop' ? 'lg:grid-cols-12' : ''} gap-10`}>
+        <div className={`grid grid-cols-1 ${isLaptop ? 'lg:grid-cols-12' : ''} gap-10`}>
           
-          {/* Main Entries Area */}
-          <div className={`${deviceType === 'laptop' ? 'lg:col-span-9' : ''} space-y-10`}>
+          <div className={`${isLaptop ? 'lg:col-span-8' : ''} space-y-10`}>
             
-            {/* Out Party Section */}
-            <section className="bg-white rounded-[2.5rem] shadow-sm border border-slate-100 overflow-hidden">
-              <div className="px-8 py-6 border-b border-slate-50 flex justify-between items-center bg-[#fcfdfe]">
+            {/* LEDGER SECTION */}
+            <section className={`bg-white rounded-[2.5rem] border border-slate-100 overflow-hidden ${isAndroid ? 'android-shadow' : 'ios-shadow'}`}>
+              <div className="px-8 py-6 border-b border-slate-50 flex items-center justify-between">
                 <div className="flex items-center gap-3">
-                  <div className="w-2.5 h-2.5 rounded-full bg-orange-500 shadow-lg shadow-orange-200"></div>
-                  <h2 className="font-black text-slate-900 tracking-tight text-xl">Out-Party Log</h2>
+                  <div className="w-3 h-3 rounded-full bg-indigo-500"></div>
+                  <h2 className="font-black text-lg tracking-tight">Ledger entries</h2>
                 </div>
                 {!isViewOnly && (
                   <button 
-                    onClick={() => setState(prev => ({ ...prev, outPartyEntries: [...prev.outPartyEntries, { id: crypto.randomUUID(), date: prev.currentDate, cash: 0, card: 0, paypal: 0 }] }))}
-                    className="p-3 bg-slate-900 text-white rounded-2xl hover:bg-black transition-all active:scale-90"
+                    onClick={() => setState(prev => ({ ...prev, section2Entries: [{ id: Math.random().toString(), date: prev.currentDate, roomNo: '', description: '', cashIn: 0, cashOut: 0, isCard: false, isPayPal: false }, ...prev.section2Entries] }))}
+                    className={`flex items-center gap-2 font-bold text-xs ${isAndroid ? 'bg-indigo-600 text-white px-4 py-2 rounded-full' : 'text-indigo-600'}`}
                   >
-                    <PlusCircle size={22} />
+                    <PlusCircle size={18} /> {isLaptop ? 'Add Entry' : ''}
                   </button>
                 )}
               </div>
+              
               <div className="overflow-x-auto custom-scrollbar">
                 <table className="w-full">
-                  <thead>
-                    <tr className="text-[10px] font-black uppercase text-slate-400 border-b border-slate-50 bg-[#fafbfc]/50">
-                      <th className="px-8 py-5 text-left tracking-widest">Date</th>
-                      <th className="px-8 py-5 text-left tracking-widest">Cash</th>
-                      <th className="px-8 py-5 text-left tracking-widest">Card</th>
-                      <th className="px-8 py-5 text-left tracking-widest">PayPal</th>
-                      {!isViewOnly && <th className="px-8 py-5"></th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-50">
-                    {displayedData.outPartyEntries.map(entry => (
-                      <tr key={entry.id} className="group hover:bg-slate-50/50 transition-colors">
-                        <td className="px-8 py-5"><input type="date" value={entry.date} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'date', e.target.value)} className="bg-transparent font-black text-slate-700 outline-none w-36" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cash || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'cash', Number(e.target.value))} className="w-28 px-4 py-3 bg-slate-100 rounded-xl font-bold text-slate-900 outline-none focus:bg-white" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.card || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'card', Number(e.target.value))} className="w-28 px-4 py-3 bg-orange-50/80 rounded-xl font-bold text-orange-700 outline-none focus:bg-white" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.paypal || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'paypal', Number(e.target.value))} className="w-28 px-4 py-3 bg-indigo-50/80 rounded-xl font-bold text-indigo-700 outline-none focus:bg-white" /></td>
-                        {!isViewOnly && <td className="px-8 py-5 text-center"><button onClick={() => setState(prev => ({ ...prev, outPartyEntries: prev.outPartyEntries.filter(e => e.id !== entry.id) }))} className="p-3 text-slate-300 hover:text-rose-500 transition-all"><Trash2 size={18} /></button></td>}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-
-            {/* Cash Book Section */}
-            <section className="bg-white rounded-[2.5rem] shadow-sm border border-slate-100 overflow-hidden">
-              <div className="px-8 py-6 border-b border-slate-50 flex justify-between items-center bg-[#fcfdfe]">
-                <div className="flex items-center gap-3">
-                  <div className="w-2.5 h-2.5 rounded-full bg-indigo-600 shadow-lg shadow-indigo-200"></div>
-                  <h2 className="font-black text-slate-900 tracking-tight text-xl">Daily Ledger</h2>
-                </div>
-                <div className="px-5 py-2.5 bg-white border border-slate-200 rounded-2xl shadow-sm flex items-center gap-3">
-                  <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest border-r border-slate-100 pr-3">Opening</span>
-                  <span className="text-base font-black text-slate-900">Rs. {displayedData.openingBalance.toLocaleString()}</span>
-                </div>
-              </div>
-              <div className="overflow-x-auto custom-scrollbar">
-                <table className="w-full">
-                  <thead>
-                    <tr className="text-[10px] font-black uppercase text-slate-400 border-b border-slate-50 bg-[#fafbfc]/50">
-                      <th className="px-8 py-5 text-left tracking-widest">RM</th>
-                      <th className="px-8 py-5 text-left tracking-widest">Description</th>
-                      <th className="px-8 py-5 text-left tracking-widest">IN (+)</th>
-                      <th className="px-8 py-5 text-left tracking-widest">OUT (-)</th>
-                      <th className="px-8 py-5 text-center tracking-widest">TYPE</th>
-                      {!isViewOnly && <th className="px-8 py-5"></th>}
+                  <thead className="bg-slate-50/50">
+                    <tr className="text-[10px] font-black uppercase text-slate-400 tracking-widest">
+                      <th className="px-8 py-4 text-left">RM</th>
+                      <th className="px-8 py-4 text-left">Detail</th>
+                      <th className="px-8 py-4 text-left">In</th>
+                      <th className="px-8 py-4 text-left">Out</th>
+                      <th className="px-8 py-4 text-center">Type</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-50">
                     {displayedData.section2Entries.map(entry => (
-                      <tr key={entry.id} className={`group transition-colors ${entry.isCard ? 'bg-orange-50/30' : entry.isPayPal ? 'bg-indigo-50/30' : ''}`}>
-                        <td className="px-8 py-5"><input type="text" placeholder="#" value={entry.roomNo} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'roomNo', e.target.value)} className="w-14 bg-transparent font-black text-slate-900 outline-none" /></td>
-                        <td className="px-8 py-5"><input type="text" placeholder="Entry details..." value={entry.description} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'description', e.target.value)} className="w-full min-w-[250px] bg-transparent font-medium text-slate-600 outline-none" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cashIn || ''} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'cashIn', Number(e.target.value))} className="w-32 px-4 py-3 bg-emerald-50 rounded-xl font-bold text-emerald-700 outline-none focus:bg-white" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cashOut || ''} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'cashOut', Number(e.target.value))} className="w-32 px-4 py-3 bg-rose-50 rounded-xl font-bold text-rose-700 outline-none focus:bg-white" /></td>
-                        <td className="px-8 py-5">
-                           <div className="flex justify-center gap-2">
-                              <button onClick={() => !isViewOnly && updateSection2(entry.id, 'isCard', !entry.isCard)} className={`w-10 h-10 rounded-xl flex items-center justify-center font-black transition-all ${entry.isCard ? 'bg-orange-500 text-white shadow-lg' : 'bg-slate-100 text-slate-400 opacity-50'}`}>C</button>
-                              <button onClick={() => !isViewOnly && updateSection2(entry.id, 'isPayPal', !entry.isPayPal)} className={`w-10 h-10 rounded-xl flex items-center justify-center font-black transition-all ${entry.isPayPal ? 'bg-indigo-600 text-white shadow-lg' : 'bg-slate-100 text-slate-400 opacity-50'}`}>P</button>
-                           </div>
+                      <tr key={entry.id} className="hover:bg-slate-50/50 transition-colors">
+                        <td className="px-8 py-4"><input type="text" value={entry.roomNo} onChange={e => updateEntry('section2', entry.id, 'roomNo', e.target.value)} disabled={isViewOnly} className="w-12 bg-transparent font-black text-slate-900 outline-none" placeholder="#" /></td>
+                        <td className="px-8 py-4"><input type="text" value={entry.description} onChange={e => updateEntry('section2', entry.id, 'description', e.target.value)} disabled={isViewOnly} className="w-full min-w-[200px] bg-transparent font-medium text-slate-600 outline-none" placeholder="Description..." /></td>
+                        <td className="px-8 py-4"><input type="number" value={entry.cashIn || ''} onChange={e => updateEntry('section2', entry.id, 'cashIn', Number(e.target.value))} disabled={isViewOnly} className="w-24 bg-emerald-50 text-emerald-700 font-bold px-3 py-2 rounded-xl outline-none" placeholder="0" /></td>
+                        <td className="px-8 py-4"><input type="number" value={entry.cashOut || ''} onChange={e => updateEntry('section2', entry.id, 'cashOut', Number(e.target.value))} disabled={isViewOnly} className="w-24 bg-rose-50 text-rose-700 font-bold px-3 py-2 rounded-xl outline-none" placeholder="0" /></td>
+                        <td className="px-8 py-4">
+                          <div className="flex justify-center gap-2">
+                            <button onClick={() => updateEntry('section2', entry.id, 'isCard', !entry.isCard)} className={`w-8 h-8 rounded-lg font-black text-xs ${entry.isCard ? 'bg-orange-500 text-white' : 'bg-slate-100 text-slate-400'}`}>C</button>
+                            <button onClick={() => updateEntry('section2', entry.id, 'isPayPal', !entry.isPayPal)} className={`w-8 h-8 rounded-lg font-black text-xs ${entry.isPayPal ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-400'}`}>P</button>
+                          </div>
                         </td>
-                        {!isViewOnly && <td className="px-8 py-5 text-center"><button onClick={() => setState(prev => ({ ...prev, section2Entries: prev.section2Entries.filter(e => e.id !== entry.id) }))} className="p-3 text-slate-300 hover:text-rose-500 transition-all"><Trash2 size={18} /></button></td>}
                       </tr>
                     ))}
+                    {displayedData.section2Entries.length === 0 && (
+                      <tr><td colSpan={5} className="py-12 text-center text-slate-300 font-bold text-xs uppercase tracking-widest italic">No entries for this period</td></tr>
+                    )}
                   </tbody>
                 </table>
               </div>
-              {!isViewOnly && (
-                <div className="p-10 flex justify-center bg-[#fafbfc]/30">
-                  <button 
-                    onClick={() => setState(prev => ({ ...prev, section2Entries: [...prev.section2Entries, { id: crypto.randomUUID(), date: prev.currentDate, isCard: false, isPayPal: false, roomNo: '', description: '', cashIn: 0, cashOut: 0 }] }))}
-                    className="flex items-center gap-4 px-10 py-5 bg-white border border-slate-200 rounded-3xl font-black text-slate-900 shadow-sm hover:shadow-xl hover:-translate-y-1 transition-all active:scale-95 group"
-                  >
-                    <PlusCircle size={24} className="text-indigo-600" /> Add New Entry
-                  </button>
-                </div>
-              )}
             </section>
           </div>
 
-          {/* Sidebar Area */}
-          <div className={`${deviceType === 'laptop' ? 'lg:col-span-3' : ''} space-y-10`}>
+          {/* SIDEBAR / ANALYTICS */}
+          <div className={`${isLaptop ? 'lg:col-span-4' : ''} space-y-8`}>
             
-            <div className="bg-white p-8 rounded-[2.5rem] border border-slate-100 card-shadow">
-              <h3 className="font-black text-slate-900 mb-6 flex items-center gap-3 text-lg"><LayoutDashboard size={22} className="text-indigo-600" /> Analytics</h3>
-              <div className="space-y-6">
-                <div className="p-6 bg-emerald-50/50 rounded-3xl border border-emerald-100">
-                   <div className="flex justify-between items-center mb-1">
-                      <span className="text-[10px] font-black text-emerald-600 uppercase tracking-widest">Total In</span>
-                      <ArrowUpCircle size={16} className="text-emerald-500" />
-                   </div>
-                   <p className="text-2xl font-black text-emerald-950">Rs. {displayedData.totals.totalCashIn.toLocaleString()}</p>
+            <div className={`p-8 bg-white rounded-[2.5rem] border border-slate-100 ${isIOS ? 'ios-shadow' : 'android-shadow'}`}>
+              <h3 className="font-black text-slate-900 flex items-center gap-3 mb-6"><LayoutDashboard size={20} className="text-indigo-600" /> Stats summary</h3>
+              <div className="space-y-4">
+                <div className="flex justify-between items-center p-4 bg-slate-50 rounded-2xl">
+                  <span className="text-xs font-bold text-slate-500">Inflow Total</span>
+                  <span className="font-black text-emerald-600">Rs. {displayedData.totals.totalCashIn.toLocaleString()}</span>
                 </div>
-                
-                <div className="p-6 bg-rose-50/50 rounded-3xl border border-rose-100">
-                   <div className="flex justify-between items-center mb-1">
-                      <span className="text-[10px] font-black text-rose-600 uppercase tracking-widest">Total Out</span>
-                      <ArrowDownCircle size={16} className="text-rose-500" />
-                   </div>
-                   <p className="text-2xl font-black text-rose-950">Rs. {displayedData.totals.totalCashOut.toLocaleString()}</p>
+                <div className="flex justify-between items-center p-4 bg-slate-50 rounded-2xl">
+                  <span className="text-xs font-bold text-slate-500">Outflow Total</span>
+                  <span className="font-black text-rose-600">Rs. {displayedData.totals.totalCashOut.toLocaleString()}</span>
                 </div>
-
-                <div className="h-px bg-slate-100 my-4"></div>
-
-                <div className="p-5 bg-orange-50/50 rounded-2xl">
-                  <span className="text-[10px] font-black text-orange-600 uppercase tracking-widest block mb-1">Cards Total</span>
-                  <p className="text-xl font-black text-orange-950">Rs. {displayedData.totals.combinedCard.toLocaleString()}</p>
+                <div className="h-px bg-slate-100 my-2"></div>
+                <div className="flex justify-between items-center p-4">
+                  <span className="text-xs font-bold text-slate-500">Card Revenue</span>
+                  <span className="font-black text-orange-500">Rs. {displayedData.totals.combinedCard.toLocaleString()}</span>
                 </div>
-                <div className="p-5 bg-indigo-50/50 rounded-2xl">
-                  <span className="text-[10px] font-black text-indigo-600 uppercase tracking-widest block mb-1">PayPal Total</span>
-                  <p className="text-xl font-black text-indigo-950">Rs. {displayedData.totals.combinedPayPal.toLocaleString()}</p>
+                <div className="flex justify-between items-center p-4">
+                  <span className="text-xs font-bold text-slate-500">PayPal Revenue</span>
+                  <span className="font-black text-indigo-600">Rs. {displayedData.totals.combinedPayPal.toLocaleString()}</span>
                 </div>
               </div>
             </div>
 
-            <div className="bg-white p-8 rounded-[2.5rem] border border-slate-100 card-shadow">
-              <div className="flex justify-between items-center mb-6">
-                <h3 className="font-black text-slate-900 flex items-center gap-3 text-lg"><History size={22} className="text-indigo-600" /> Archive</h3>
-                <span className="text-[10px] font-black bg-slate-100 text-slate-500 px-3 py-1 rounded-full">{state.history.length}</span>
-              </div>
-              <div className="space-y-3 max-h-[400px] overflow-y-auto custom-scrollbar pr-2">
+            <div className={`p-8 bg-white rounded-[2.5rem] border border-slate-100 ${isIOS ? 'ios-shadow' : 'android-shadow'}`}>
+              <h3 className="font-black text-slate-900 flex items-center gap-3 mb-6"><History size={20} className="text-indigo-600" /> Daily Archive</h3>
+              <div className="space-y-3 max-h-[300px] overflow-y-auto custom-scrollbar pr-2">
                 {state.history.map(record => (
                   <button 
                     key={record.date}
                     onClick={() => setSelectedHistoryDate(record.date)}
-                    className={`w-full p-5 rounded-2xl border text-left transition-all group ${selectedHistoryDate === record.date ? 'bg-slate-900 border-slate-900 text-white shadow-xl' : 'bg-slate-50 border-transparent hover:border-slate-200 text-slate-600'}`}
+                    className={`w-full p-4 flex items-center justify-between rounded-2xl border transition-all ${selectedHistoryDate === record.date ? 'bg-slate-900 text-white border-slate-900' : 'bg-white border-slate-50 hover:border-indigo-100 text-slate-600'}`}
                   >
-                    <div className="flex justify-between items-center mb-2">
-                      <span className="font-black text-sm">{record.date}</span>
-                      <ArrowRight size={16} className={`transition-transform group-hover:translate-x-1 ${selectedHistoryDate === record.date ? 'text-white' : 'text-slate-300'}`} />
-                    </div>
-                    <p className={`text-[10px] font-black tracking-widest uppercase ${selectedHistoryDate === record.date ? 'text-indigo-300' : 'text-slate-400'}`}>Rs. {record.closingBalance.toLocaleString()}</p>
+                    <span className="text-xs font-bold">{record.date}</span>
+                    <span className="text-[10px] font-black opacity-60 tracking-tighter">Rs. {record.closingBalance.toLocaleString()}</span>
                   </button>
                 ))}
               </div>
             </div>
+
           </div>
         </div>
       </main>
 
-      {/* Mobile-Only Status Pill */}
-      {deviceType === 'mobile' && (
-        <div className={`fixed bottom-32 left-1/2 -translate-x-1/2 px-8 py-4 rounded-[2rem] shadow-2xl flex items-center gap-3 font-black text-[10px] z-50 ring-4 ring-white transition-all duration-500 ${
-          syncStatus === 'connected' ? 'bg-emerald-600 text-white animate-bounce' : 
-          syncStatus === 'connecting' ? 'bg-amber-500 text-white animate-pulse-slow' : 'bg-slate-700 text-slate-300'
-        }`}>
-          {syncStatus === 'connected' ? <CloudSync size={20} /> : <Loader2 size={20} className="animate-spin" />}
-          <span className="uppercase tracking-widest">
-            {syncStatus === 'connected' ? 'SECURE LIVE SYNC' : 
-             syncStatus === 'connecting' ? `RECONNECTING IN ${nextAttemptIn}S` : 'VAULT OFFLINE'}
-          </span>
-        </div>
-      )}
+      {/* MOBILE NAV: Dynamic per OS */}
+      {!isLaptop && (
+        <nav className={`fixed bottom-0 left-0 right-0 z-[300] border-t flex justify-around items-center px-4 py-4 ${isIOS ? 'glass border-slate-200 ios-tab-bar' : 'bg-white border-slate-100 pb-6'}`}>
+           <button onClick={() => { setActiveTab('ledger'); setSelectedHistoryDate(null); }} className={`flex flex-col items-center gap-1 transition-colors ${activeTab === 'ledger' ? 'text-indigo-600' : 'text-slate-400'}`}>
+              <LayoutDashboard size={24} strokeWidth={activeTab === 'ledger' ? 2.5 : 2} />
+              <span className="text-[10px] font-bold uppercase tracking-widest">Ledger</span>
+           </button>
+           
+           {!isViewOnly && (
+             <button 
+               onClick={handleEndDay}
+               className={`w-14 h-14 rounded-2xl flex items-center justify-center text-white -mt-10 shadow-2xl transition-transform active:scale-90 ${isAndroid ? 'bg-indigo-600 rounded-full' : 'bg-slate-900 ios-shadow'}`}
+             >
+               <RefreshCcw size={28} />
+             </button>
+           )}
 
-      {/* Mobile Bottom Navigation */}
-      {deviceType === 'mobile' && (
-        <nav className="fixed bottom-0 left-0 right-0 glass border-t border-slate-200 px-8 py-6 flex justify-between items-center z-[100] pb-10">
-          <button 
-            onClick={() => { setSelectedHistoryDate(null); setActiveTab('entries'); }}
-            className={`flex flex-col items-center gap-1.5 transition-all ${activeTab === 'entries' && !selectedHistoryDate ? 'text-indigo-600 scale-110' : 'text-slate-300'}`}
-          >
-            <LayoutDashboard size={28} strokeWidth={2.5} />
-            <span className="text-[10px] font-black uppercase tracking-widest">Entries</span>
-          </button>
-          
-          <button 
-            onClick={() => handleDayEnd()}
-            className="w-20 h-20 bg-rose-500 rounded-[2.5rem] flex items-center justify-center text-white shadow-2xl shadow-rose-200 -mt-16 border-[6px] border-white active:scale-90 transition-all group"
-          >
-            <RefreshCcw size={32} strokeWidth={2.5} />
-          </button>
-          
-          <button 
-             onClick={() => { setActiveTab('history'); }}
-             className={`flex flex-col items-center gap-1.5 transition-all ${activeTab === 'history' ? 'text-indigo-600 scale-110' : 'text-slate-300'}`}
-          >
-            <History size={28} strokeWidth={2.5} />
-            <span className="text-[10px] font-black uppercase tracking-widest">Archive</span>
-          </button>
+           <button onClick={() => setActiveTab('archive')} className={`flex flex-col items-center gap-1 transition-colors ${activeTab === 'archive' ? 'text-indigo-600' : 'text-slate-400'}`}>
+              <History size={24} strokeWidth={activeTab === 'archive' ? 2.5 : 2} />
+              <span className="text-[10px] font-bold uppercase tracking-widest">Archive</span>
+           </button>
         </nav>
       )}
 
-      <footer className="bg-slate-50/50 border-t border-slate-100 p-8 mt-auto">
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-6">
-          <div className="flex items-center gap-3 text-slate-300 text-[10px] font-black uppercase tracking-[0.3em]">
-            <FileText size={16} /> SBC Management System
+      {/* FOOTER */}
+      {isLaptop && (
+        <footer className="bg-white border-t border-slate-200 p-8 mt-auto">
+          <div className="max-w-7xl mx-auto flex items-center justify-between opacity-40">
+            <div className="flex items-center gap-3 text-[10px] font-black uppercase tracking-[0.3em]"><FileText size={16} /> SBC Internal Management</div>
+            <div className="text-[10px] font-black uppercase tracking-widest">Vault Pro v1.4.0 — High Availability Cloud</div>
           </div>
-          <div className="flex items-center gap-8">
-            <div className={`w-2.5 h-2.5 rounded-full ${syncStatus === 'connected' ? 'bg-emerald-500 status-pulse-green' : 'bg-slate-300'}`}></div>
-            <div className="text-[10px] font-black text-indigo-600 bg-white border border-slate-200 px-5 py-2 rounded-2xl">
-              SBC VAULT PRO v3.7
-            </div>
-          </div>
-        </div>
-      </footer>
+        </footer>
+      )}
+
     </div>
   );
 };
