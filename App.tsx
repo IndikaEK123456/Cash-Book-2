@@ -13,8 +13,11 @@ import Peer, { DataConnection } from 'peerjs';
 const STORAGE_KEY = 'sbc_pro_vault_v3';
 const SYNC_KEY_STORAGE = 'sbc_sync_secret';
 
-// PeerJS ID constraints: alphanumeric, -, or _
-const sanitizeId = (id: string) => id.trim().replace(/[^A-Za-z0-9-_]/g, '');
+/**
+ * PeerJS ID constraints: alphanumeric, -, or _
+ * We lowercase and remove everything else to prevent "invalid ID" errors.
+ */
+const sanitizeId = (id: string) => id.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
 
 const MIN_RECONNECT_DELAY = 2000;
 const MAX_RECONNECT_DELAY = 60000;
@@ -68,6 +71,7 @@ const App: React.FC = () => {
       setSyncStatus('connected');
       setReconnectDelay(MIN_RECONNECT_DELAY); // Reset backoff on success
       setNextAttemptIn(0);
+      setErrorMessage(null);
     });
     
     conn.on('data', (data: any) => {
@@ -97,7 +101,8 @@ const App: React.FC = () => {
     if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
 
     const delay = reconnectDelay;
-    setReconnectDelay(prev => Math.min(prev * 2, MAX_RECONNECT_DELAY)); // Exponential increase
+    // Exponential backoff
+    setReconnectDelay(prev => Math.min(prev * 1.5, MAX_RECONNECT_DELAY)); 
     
     let secondsLeft = Math.ceil(delay / 1000);
     setNextAttemptIn(secondsLeft);
@@ -118,8 +123,8 @@ const App: React.FC = () => {
     const cleanKey = sanitizeId(key);
     if (!cleanKey) return;
     
-    const hostId = `sbc-host-${cleanKey.toLowerCase()}`;
-    const clientId = `sbc-client-${cleanKey.toLowerCase()}-${Math.floor(Math.random() * 9999)}`;
+    const hostId = `sbc-host-${cleanKey}`;
+    const clientId = `sbc-client-${cleanKey}-${Math.floor(Math.random() * 9999)}`;
     const myId = deviceType === 'laptop' ? hostId : clientId;
 
     if (peerRef.current) peerRef.current.destroy();
@@ -134,7 +139,7 @@ const App: React.FC = () => {
       if (deviceType === 'mobile') {
         attemptConnection(hostId);
       } else {
-        setSyncStatus('disconnected'); // Laptop sits and waits
+        setSyncStatus('disconnected'); // Laptop sits and waits for incoming
       }
     });
 
@@ -151,9 +156,9 @@ const App: React.FC = () => {
 
     peer.on('error', (err) => {
       console.error('Peer error:', err);
-      if (err.type === 'invalid-id') {
+      if (err.type === 'invalid-id' || err.message.includes('ID')) {
         setSyncStatus('error');
-        setErrorMessage("Invalid key. Use letters and numbers only.");
+        setErrorMessage("Invalid character in sync key. Use letters, numbers, and hyphens only.");
       } else {
         setSyncStatus('error');
       }
@@ -173,7 +178,7 @@ const App: React.FC = () => {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && syncKey && deviceType === 'mobile' && syncStatus !== 'connected') {
         setReconnectDelay(MIN_RECONNECT_DELAY);
-        attemptConnection(`sbc-host-${sanitizeId(syncKey).toLowerCase()}`);
+        attemptConnection(`sbc-host-${sanitizeId(syncKey)}`);
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
@@ -296,12 +301,12 @@ const App: React.FC = () => {
               <CloudSync size={44} />
             </div>
             <h3 className="text-3xl font-extrabold text-slate-900 mb-3 tracking-tight">Sync Vault</h3>
-            <p className="text-slate-500 text-sm mb-10 leading-relaxed">Enter your secret key to link your Laptop, Android, and iPhone together instantly.</p>
+            <p className="text-slate-500 text-sm mb-10 leading-relaxed">Enter your secret key (e.g. shivas123) to link all your devices together instantly.</p>
             <div className="space-y-5">
               <input 
                 autoFocus
                 type="text"
-                placeholder="Secret Key (e.g. shivas123)" 
+                placeholder="Secret Key" 
                 className="w-full px-8 py-5 bg-slate-50 rounded-2xl border-2 border-slate-100 focus:border-indigo-500 focus:bg-white transition-all outline-none font-bold text-center uppercase tracking-widest"
                 onKeyDown={(e) => e.key === 'Enter' && saveSyncKey((e.target as HTMLInputElement).value)}
                 defaultValue={syncKey}
@@ -313,26 +318,13 @@ const App: React.FC = () => {
                 Connect Devices <ArrowRight size={20} />
               </button>
             </div>
+            {errorMessage && <p className="mt-4 text-rose-500 text-xs font-bold">{errorMessage}</p>}
           </div>
         </div>
       )}
 
-      {/* Connection Indicator Bar */}
-      <div className="sticky top-0 z-[100] h-1.5 w-full bg-slate-100 overflow-hidden">
-        {syncStatus === 'connecting' && <div className="h-full bg-indigo-500 animate-[loading_2s_infinite_linear]" style={{width: '30%', backgroundSize: '200% 100%'}}></div>}
-        {syncStatus === 'connected' && <div className="h-full bg-emerald-500 w-full transition-all duration-1000"></div>}
-        {syncStatus === 'disconnected' && <div className="h-full bg-amber-500 w-full transition-all duration-1000 opacity-50"></div>}
-      </div>
-
-      <style>{`
-        @keyframes loading {
-          0% { transform: translateX(-100%); }
-          100% { transform: translateX(350%); }
-        }
-      `}</style>
-
       {/* Header */}
-      <header className="glass border-b border-slate-200/50 px-4 md:px-10 py-5">
+      <header className="glass border-b border-slate-200/50 px-4 md:px-10 py-5 sticky top-0 z-[100]">
         <div className="max-w-7xl mx-auto flex justify-between items-center">
           <div className="flex items-center gap-5">
             <div className="relative">
@@ -354,7 +346,7 @@ const App: React.FC = () => {
                   syncStatus === 'connecting' ? 'text-amber-600' : 'text-slate-400'
                 }`}>
                   {syncStatus === 'connected' ? 'Live & Synced' : 
-                   syncStatus === 'connecting' ? `Retrying in ${nextAttemptIn}s...` : 'Offline Mode'}
+                   syncStatus === 'connecting' ? `Retrying in ${nextAttemptIn}s...` : 'Offline'}
                 </div>
                 <span className="w-1 h-1 rounded-full bg-slate-200"></span>
                 <span className="text-[10px] font-black text-indigo-600 uppercase tracking-widest">{displayedData.date}</span>
@@ -379,22 +371,20 @@ const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Prominent Connectivity Status (For Mobile) */}
-      {deviceType === 'mobile' && syncStatus !== 'connected' && (
-        <div className={`px-4 py-3 text-center border-b transition-all duration-500 ${
-          syncStatus === 'connecting' ? 'bg-amber-50 border-amber-100 text-amber-700' : 'bg-slate-50 border-slate-200 text-slate-500'
-        }`}>
-          <div className="flex items-center justify-center gap-3">
-            {syncStatus === 'connecting' ? <Loader2 size={16} className="animate-spin" /> : <Unlink size={16} />}
-            <p className="text-xs font-black uppercase tracking-widest">
-              {syncStatus === 'connecting' ? `RECONNECTING IN ${nextAttemptIn}S...` : 'HOST OFFLINE - WAITING TO RECONNECT'}
-            </p>
-          </div>
-        </div>
-      )}
-
       <main className="flex-1 max-w-7xl mx-auto w-full p-4 md:p-10 space-y-10 pb-36">
         
+        {/* Status Indicators for Connectivity */}
+        {syncStatus !== 'connected' && (
+          <div className={`p-4 rounded-3xl border flex items-center justify-center gap-4 transition-all duration-500 ${
+            syncStatus === 'connecting' ? 'bg-amber-50 border-amber-200 text-amber-800' : 'bg-slate-100 border-slate-200 text-slate-600'
+          }`}>
+             {syncStatus === 'connecting' ? <Loader2 size={18} className="animate-spin" /> : <Unlink size={18} />}
+             <span className="text-xs font-black uppercase tracking-widest">
+                {syncStatus === 'connecting' ? `Establishing Cloud Sync... Attempt in ${nextAttemptIn}s` : 'Host Disconnected - Using Local Vault Only'}
+             </span>
+          </div>
+        )}
+
         {/* Market Rates Widget */}
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
           <div className="md:col-span-2 bg-gradient-to-br from-slate-900 to-indigo-950 p-8 rounded-[2.5rem] shadow-2xl shadow-indigo-100 text-white flex justify-between items-center relative overflow-hidden group">
@@ -484,7 +474,7 @@ const App: React.FC = () => {
                       </tr>
                     ))}
                     {displayedData.outPartyEntries.length === 0 && (
-                      <tr><td colSpan={5} className="px-8 py-16 text-center text-slate-300 font-bold uppercase tracking-[0.2em] text-xs italic">No out-party entries today</td></tr>
+                      <tr><td colSpan={5} className="px-8 py-16 text-center text-slate-300 font-bold uppercase tracking-[0.2em] text-xs italic">No entries for today</td></tr>
                     )}
                   </tbody>
                 </table>
@@ -615,7 +605,7 @@ const App: React.FC = () => {
         </div>
       </main>
 
-      {/* Sync Status Floating Pill for Mobile */}
+      {/* Mobile-Only Prominent Sync Pill */}
       {deviceType === 'mobile' && (
         <div className={`fixed bottom-32 left-1/2 -translate-x-1/2 px-8 py-4 rounded-[2rem] shadow-2xl flex items-center gap-3 font-black text-[10px] z-50 ring-4 ring-white transition-all duration-500 ${
           syncStatus === 'connected' ? 'bg-emerald-600 text-white animate-bounce' : 
@@ -623,7 +613,7 @@ const App: React.FC = () => {
         }`}>
           {syncStatus === 'connected' ? <CloudSync size={20} /> : <Loader2 size={20} className="animate-spin" />}
           <span className="uppercase tracking-widest">
-            {syncStatus === 'connected' ? 'SECURE LIVE SYNC ACTIVE' : 
+            {syncStatus === 'connected' ? 'SECURE LIVE SYNC' : 
              syncStatus === 'connecting' ? `RECONNECTING IN ${nextAttemptIn}S` : 'VAULT OFFLINE'}
           </span>
         </div>
@@ -652,7 +642,7 @@ const App: React.FC = () => {
              className={`flex flex-col items-center gap-1.5 transition-all ${activeTab === 'history' ? 'text-indigo-600 scale-110' : 'text-slate-300'}`}
           >
             <History size={28} strokeWidth={2.5} />
-            <span className="text-[10px] font-black uppercase tracking-widest">Vault</span>
+            <span className="text-[10px] font-black uppercase tracking-widest">Archive</span>
           </button>
         </nav>
       )}
@@ -660,7 +650,7 @@ const App: React.FC = () => {
       <footer className="bg-slate-50/50 border-t border-slate-100 p-8 mt-auto">
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-6">
           <div className="flex items-center gap-3 text-slate-300 text-[10px] font-black uppercase tracking-[0.3em]">
-            <FileText size={16} /> SBC Internal Management
+            <FileText size={16} /> Shivas Beach Cabanas Internal
           </div>
           <div className="flex items-center gap-8">
             <div className="flex items-center gap-2">
@@ -668,7 +658,7 @@ const App: React.FC = () => {
               <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Secure Cloud Active</span>
             </div>
             <div className="text-[10px] font-black text-indigo-600 bg-white border border-slate-200 px-5 py-2 rounded-2xl shadow-sm">
-              SBC VAULT PRO v3.5
+              SBC VAULT PRO v3.6
             </div>
           </div>
         </div>
