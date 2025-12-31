@@ -1,0 +1,7 @@
+{
+  "name": "Shivas Beach Cabanas - Cash Book",
+  "description": "A comprehensive cash management system for Shivas Beach Cabanas with dual-section accounting, live exchange rates, and multi-device sync capabilities.",
+  "requestFramePermissions": [
+    "geolocation"
+  ]
+}
