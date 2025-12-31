@@ -5,15 +5,19 @@ import {
   PlusCircle, Trash2, RefreshCw, Monitor, Smartphone, Lock, Unlock, Calendar,
   Wifi, QrCode, X, Zap, CheckCircle2, History, ChevronLeft, ArrowRight,
   TrendingUp, FileText, Settings, Database, CloudSync, LayoutDashboard,
-  ShieldCheck, AlertCircle, RefreshCcw, ArrowDownCircle, ArrowUpCircle
+  ShieldCheck, AlertCircle, RefreshCcw, ArrowDownCircle, ArrowUpCircle,
+  Loader2, Link2, Unlink
 } from 'lucide-react';
 import Peer, { DataConnection } from 'peerjs';
 
 const STORAGE_KEY = 'sbc_pro_vault_v3';
 const SYNC_KEY_STORAGE = 'sbc_sync_secret';
 
-// Helper to ensure Peer ID is valid (only alphanumeric, hyphens, and underscores)
+// PeerJS ID constraints: alphanumeric, -, or _
 const sanitizeId = (id: string) => id.trim().replace(/[^A-Za-z0-9-_]/g, '');
+
+const MIN_RECONNECT_DELAY = 2000;
+const MAX_RECONNECT_DELAY = 60000;
 
 const App: React.FC = () => {
   const [deviceType, setDeviceType] = useState<'laptop' | 'mobile'>(
@@ -30,9 +34,12 @@ const App: React.FC = () => {
   const [selectedHistoryDate, setSelectedHistoryDate] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'error'>('disconnected');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [reconnectDelay, setReconnectDelay] = useState(MIN_RECONNECT_DELAY);
+  const [nextAttemptIn, setNextAttemptIn] = useState<number>(0);
   
   const peerRef = useRef<Peer | null>(null);
-  const reconnectInterval = useRef<any>(null);
+  const reconnectTimeoutRef = useRef<any>(null);
+  const countdownIntervalRef = useRef<any>(null);
 
   const initialAppState: AppState = {
     outPartyEntries: [],
@@ -49,78 +56,18 @@ const App: React.FC = () => {
 
   const isViewOnly = !!selectedHistoryDate;
 
-  // Sync Logic: Persistent ID Generation
-  const initPeer = useCallback((key: string) => {
-    const cleanKey = sanitizeId(key);
-    if (!cleanKey) return;
-    
-    // PeerJS IDs must be alphanumeric, -, or _
-    const hostId = `sbc-host-${cleanKey.toLowerCase()}`;
-    const clientId = `sbc-client-${cleanKey.toLowerCase()}-${Math.floor(Math.random() * 9999)}`;
-    const myId = deviceType === 'laptop' ? hostId : clientId;
-
-    if (peerRef.current) {
-      peerRef.current.destroy();
-    }
-
-    const peer = new Peer(myId);
-    peerRef.current = peer;
-
-    peer.on('open', (id) => {
-      setPeerId(id);
-      setSyncStatus('connecting');
-      setErrorMessage(null);
-      
-      if (deviceType === 'mobile') {
-        attemptConnection(hostId);
-      }
-    });
-
-    peer.on('connection', (conn) => {
-      setConnections(prev => {
-        // Prevent duplicate connections from same peer
-        if (prev.some(p => p.peer === conn.peer)) return prev;
-        return [...prev, conn];
-      });
-      setSyncStatus('connected');
-      
-      conn.on('open', () => conn.send(state));
-      
-      conn.on('data', (data: any) => {
-        // Any device can push updates to keep everyone in sync
-        setState(data as AppState);
-      });
-
-      conn.on('close', () => {
-        setConnections(prev => prev.filter(c => c.peer !== conn.peer));
-        if (connections.length <= 1) setSyncStatus('connecting');
-      });
-    });
-
-    peer.on('error', (err) => {
-      console.error('Peer error:', err);
-      if (err.type === 'peer-unavailable') {
-        setSyncStatus('disconnected');
-      } else if (err.type === 'invalid-id') {
-        setSyncStatus('error');
-        setErrorMessage("Invalid characters in your Sync Key. Use only letters and numbers.");
-      } else {
-        setSyncStatus('error');
-        setErrorMessage(err.message);
-      }
-    });
-  }, [deviceType, state, connections.length]);
-
-  const attemptConnection = (hostId: string) => {
+  // Connection Attempt Logic
+  const attemptConnection = useCallback((hostId: string) => {
     if (!peerRef.current || deviceType !== 'mobile') return;
     
-    const conn = peerRef.current.connect(hostId, {
-      reliable: true
-    });
+    setSyncStatus('connecting');
+    const conn = peerRef.current.connect(hostId, { reliable: true });
     
     conn.on('open', () => {
       setConnections([conn]);
       setSyncStatus('connected');
+      setReconnectDelay(MIN_RECONNECT_DELAY); // Reset backoff on success
+      setNextAttemptIn(0);
     });
     
     conn.on('data', (data: any) => {
@@ -128,52 +75,116 @@ const App: React.FC = () => {
     });
     
     conn.on('close', () => {
-      setSyncStatus('disconnected');
-      setConnections([]);
+      handleDisconnection(hostId);
     });
     
     conn.on('error', (err) => {
       console.error('Connection error:', err);
-      setSyncStatus('disconnected');
+      handleDisconnection(hostId);
     });
+  }, [deviceType]);
+
+  const handleDisconnection = (hostId: string) => {
+    setConnections([]);
+    if (syncStatus !== 'connected') return;
+    
+    setSyncStatus('disconnected');
+    scheduleReconnect(hostId);
   };
 
-  useEffect(() => {
-    if (syncKey) {
-      initPeer(syncKey);
-      
-      // Heartbeat/Auto-reconnect for mobile
-      if (deviceType === 'mobile') {
-        reconnectInterval.current = setInterval(() => {
-          if (syncStatus === 'disconnected' || connections.length === 0) {
-            attemptConnection(`sbc-host-${sanitizeId(syncKey).toLowerCase()}`);
-          }
-        }, 5000);
-      }
-    }
-    return () => clearInterval(reconnectInterval.current);
-  }, [syncKey, deviceType, syncStatus]);
+  const scheduleReconnect = (hostId: string) => {
+    if (reconnectTimeoutRef.current) clearTimeout(reconnectTimeoutRef.current);
+    if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
 
-  // Handle Visibility Change for Re-sync (Instant reconnect when app is opened)
+    const delay = reconnectDelay;
+    setReconnectDelay(prev => Math.min(prev * 2, MAX_RECONNECT_DELAY)); // Exponential increase
+    
+    let secondsLeft = Math.ceil(delay / 1000);
+    setNextAttemptIn(secondsLeft);
+
+    countdownIntervalRef.current = setInterval(() => {
+      secondsLeft -= 1;
+      setNextAttemptIn(secondsLeft);
+      if (secondsLeft <= 0) clearInterval(countdownIntervalRef.current);
+    }, 1000);
+
+    reconnectTimeoutRef.current = setTimeout(() => {
+      attemptConnection(hostId);
+    }, delay);
+  };
+
+  // Peer Initialization
+  const initPeer = useCallback((key: string) => {
+    const cleanKey = sanitizeId(key);
+    if (!cleanKey) return;
+    
+    const hostId = `sbc-host-${cleanKey.toLowerCase()}`;
+    const clientId = `sbc-client-${cleanKey.toLowerCase()}-${Math.floor(Math.random() * 9999)}`;
+    const myId = deviceType === 'laptop' ? hostId : clientId;
+
+    if (peerRef.current) peerRef.current.destroy();
+
+    const peer = new Peer(myId);
+    peerRef.current = peer;
+
+    peer.on('open', (id) => {
+      setPeerId(id);
+      setErrorMessage(null);
+      
+      if (deviceType === 'mobile') {
+        attemptConnection(hostId);
+      } else {
+        setSyncStatus('disconnected'); // Laptop sits and waits
+      }
+    });
+
+    peer.on('connection', (conn) => {
+      setConnections(prev => [...prev.filter(p => p.peer !== conn.peer), conn]);
+      setSyncStatus('connected');
+      conn.on('open', () => conn.send(state));
+      conn.on('data', (data: any) => setState(data as AppState));
+      conn.on('close', () => {
+        setConnections(prev => prev.filter(c => c.peer !== conn.peer));
+        if (connections.length <= 1) setSyncStatus('disconnected');
+      });
+    });
+
+    peer.on('error', (err) => {
+      console.error('Peer error:', err);
+      if (err.type === 'invalid-id') {
+        setSyncStatus('error');
+        setErrorMessage("Invalid key. Use letters and numbers only.");
+      } else {
+        setSyncStatus('error');
+      }
+    });
+  }, [deviceType, state, connections.length, attemptConnection]);
+
+  useEffect(() => {
+    if (syncKey) initPeer(syncKey);
+    return () => {
+      clearTimeout(reconnectTimeoutRef.current);
+      clearInterval(countdownIntervalRef.current);
+    };
+  }, [syncKey, deviceType]);
+
+  // Handle Visibility Change for instant re-sync
   useEffect(() => {
     const handleVisibility = () => {
-      if (document.visibilityState === 'visible' && syncKey && deviceType === 'mobile') {
+      if (document.visibilityState === 'visible' && syncKey && deviceType === 'mobile' && syncStatus !== 'connected') {
+        setReconnectDelay(MIN_RECONNECT_DELAY);
         attemptConnection(`sbc-host-${sanitizeId(syncKey).toLowerCase()}`);
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
     return () => document.removeEventListener('visibilitychange', handleVisibility);
-  }, [syncKey, deviceType]);
+  }, [syncKey, deviceType, syncStatus, attemptConnection]);
 
   // Local Storage and State Push
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    
-    // Broadcast state changes
     if (connections.length > 0) {
-      connections.forEach(conn => {
-        if (conn.open) conn.send(state);
-      });
+      connections.forEach(conn => { if (conn.open) conn.send(state); });
     }
   }, [state, connections]);
 
@@ -194,7 +205,7 @@ const App: React.FC = () => {
       setExchangeRates(rates);
     };
     getRates();
-    const interval = setInterval(getRates, 300000); // 5 mins
+    const interval = setInterval(getRates, 300000);
     return () => clearInterval(interval);
   }, []);
 
@@ -209,9 +220,7 @@ const App: React.FC = () => {
     const opPayPal = outParty.reduce((sum, e) => sum + Number(e.paypal || 0), 0);
 
     let s2RowAdj = 0;
-    section2.forEach(e => {
-      if (e.isCard || e.isPayPal) s2RowAdj += Number(e.cashIn || 0);
-    });
+    section2.forEach(e => { if (e.isCard || e.isPayPal) s2RowAdj += Number(e.cashIn || 0); });
 
     const s2CashIn = section2.reduce((sum, e) => sum + Number(e.cashIn || 0), 0);
     const s2CashOut = section2.reduce((sum, e) => sum + Number(e.cashOut || 0), 0);
@@ -249,7 +258,6 @@ const App: React.FC = () => {
 
   const handleDayEnd = () => {
     if (isViewOnly || !window.confirm("Safe End? Today's record will be archived and balance carried forward.")) return;
-    
     const record: DailyRecord = {
       date: state.currentDate,
       outPartyEntries: [...state.outPartyEntries],
@@ -258,7 +266,6 @@ const App: React.FC = () => {
       closingBalance: currentCalculations.drawerBalance,
       totals: { ...currentCalculations }
     };
-
     setState(prev => ({
       ...prev,
       history: [record, ...prev.history].slice(0, 100),
@@ -278,95 +285,111 @@ const App: React.FC = () => {
     setState(prev => ({ ...prev, section2Entries: prev.section2Entries.map(e => e.id === id ? { ...e, [field]: value } : e) }));
   };
 
-  const getSyncColor = () => {
-    if (syncStatus === 'connected') return 'bg-green-500';
-    if (syncStatus === 'connecting') return 'bg-amber-500';
-    if (syncStatus === 'error') return 'bg-rose-500';
-    return 'bg-slate-400';
-  };
-
   return (
-    <div className={`min-h-screen flex flex-col ${deviceType === 'laptop' ? 'bg-[#fcfdfe]' : 'bg-white'}`}>
+    <div className={`min-h-screen flex flex-col ${deviceType === 'laptop' ? 'bg-[#f8fafc]' : 'bg-white'}`}>
       
       {/* Sync Key Setup Modal */}
       {isSyncModalOpen && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center p-6 bg-slate-900/60 backdrop-blur-xl animate-in fade-in duration-300">
           <div className="bg-white rounded-[2.5rem] w-full max-w-sm p-8 shadow-2xl border border-white/40 text-center scale-up animate-in zoom-in-95 duration-300">
-            <div className="w-24 h-24 bg-gradient-to-br from-indigo-500 to-blue-600 rounded-[2rem] flex items-center justify-center mx-auto mb-8 text-white shadow-xl shadow-indigo-200">
-              <CloudSync size={44} strokeWidth={1.5} />
+            <div className="w-24 h-24 bg-indigo-600 rounded-[2rem] flex items-center justify-center mx-auto mb-8 text-white shadow-xl shadow-indigo-200">
+              <CloudSync size={44} />
             </div>
-            <h3 className="text-3xl font-extrabold text-slate-900 mb-3 tracking-tight">Sync Your Vault</h3>
-            <p className="text-slate-500 text-sm mb-10 leading-relaxed px-2">Use a simple secret key (like 'shivas123') to link all your devices together instantly.</p>
-            
+            <h3 className="text-3xl font-extrabold text-slate-900 mb-3 tracking-tight">Sync Vault</h3>
+            <p className="text-slate-500 text-sm mb-10 leading-relaxed">Enter your secret key to link your Laptop, Android, and iPhone together instantly.</p>
             <div className="space-y-5">
-              <div className="relative">
-                <input 
-                  autoFocus
-                  type="text"
-                  placeholder="Secret Sync Key" 
-                  className="w-full px-8 py-5 bg-slate-50 rounded-2xl border-2 border-slate-100 focus:border-indigo-500 focus:bg-white transition-all outline-none font-bold text-center uppercase tracking-widest placeholder:text-slate-300"
-                  onKeyDown={(e) => e.key === 'Enter' && saveSyncKey((e.target as HTMLInputElement).value)}
-                  defaultValue={syncKey}
-                />
-              </div>
+              <input 
+                autoFocus
+                type="text"
+                placeholder="Secret Key (e.g. shivas123)" 
+                className="w-full px-8 py-5 bg-slate-50 rounded-2xl border-2 border-slate-100 focus:border-indigo-500 focus:bg-white transition-all outline-none font-bold text-center uppercase tracking-widest"
+                onKeyDown={(e) => e.key === 'Enter' && saveSyncKey((e.target as HTMLInputElement).value)}
+                defaultValue={syncKey}
+              />
               <button 
                 onClick={() => saveSyncKey((document.querySelector('input') as HTMLInputElement).value)}
-                className="w-full bg-slate-900 hover:bg-black text-white py-5 rounded-2xl font-bold shadow-2xl transition-all flex items-center justify-center gap-3 active:scale-95 group"
+                className="w-full bg-slate-900 hover:bg-black text-white py-5 rounded-2xl font-bold shadow-2xl transition-all active:scale-95 flex items-center justify-center gap-3"
               >
-                Connect Devices <ArrowRight size={20} className="group-hover:translate-x-1 transition-transform" />
+                Connect Devices <ArrowRight size={20} />
               </button>
             </div>
           </div>
         </div>
       )}
 
+      {/* Connection Indicator Bar */}
+      <div className="sticky top-0 z-[100] h-1.5 w-full bg-slate-100 overflow-hidden">
+        {syncStatus === 'connecting' && <div className="h-full bg-indigo-500 animate-[loading_2s_infinite_linear]" style={{width: '30%', backgroundSize: '200% 100%'}}></div>}
+        {syncStatus === 'connected' && <div className="h-full bg-emerald-500 w-full transition-all duration-1000"></div>}
+        {syncStatus === 'disconnected' && <div className="h-full bg-amber-500 w-full transition-all duration-1000 opacity-50"></div>}
+      </div>
+
+      <style>{`
+        @keyframes loading {
+          0% { transform: translateX(-100%); }
+          100% { transform: translateX(350%); }
+        }
+      `}</style>
+
       {/* Header */}
-      <header className="sticky top-0 z-50 glass border-b border-slate-200/50 px-4 md:px-10 py-5">
+      <header className="glass border-b border-slate-200/50 px-4 md:px-10 py-5">
         <div className="max-w-7xl mx-auto flex justify-between items-center">
           <div className="flex items-center gap-5">
-            <div className="relative group">
-              <div className="w-14 h-14 bg-slate-900 rounded-[1.25rem] flex items-center justify-center text-white shadow-lg transition-transform group-hover:scale-105">
+            <div className="relative">
+              <div className="w-14 h-14 bg-slate-900 rounded-[1.25rem] flex items-center justify-center text-white shadow-lg">
                 <Database size={28} />
               </div>
-              <div className={`absolute -bottom-1 -right-1 w-5 h-5 rounded-full border-4 border-white ${getSyncColor()} ${syncStatus === 'connected' ? 'status-pulse' : ''}`}></div>
+              <div className={`absolute -bottom-1 -right-1 w-5 h-5 rounded-full border-4 border-white flex items-center justify-center shadow-sm ${
+                syncStatus === 'connected' ? 'bg-emerald-500 status-pulse-green' : 
+                syncStatus === 'connecting' ? 'bg-amber-500 animate-pulse' : 'bg-slate-300'
+              }`}>
+                {syncStatus === 'connected' ? <CheckCircle2 size={10} className="text-white" /> : <Wifi size={10} className="text-white" />}
+              </div>
             </div>
             <div>
-              <h1 className="text-2xl font-black text-slate-900 tracking-tight leading-none mb-1.5">SBC <span className="text-indigo-600">Vault</span></h1>
+              <h1 className="text-2xl font-black text-slate-900 tracking-tight leading-none mb-1.5">SBC Vault</h1>
               <div className="flex items-center gap-3">
-                <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest">
-                  {syncStatus === 'error' ? 'Key Error' : syncStatus}
-                </span>
-                <span className="w-1 h-1 rounded-full bg-slate-300"></span>
+                <div className={`flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest ${
+                  syncStatus === 'connected' ? 'text-emerald-600' : 
+                  syncStatus === 'connecting' ? 'text-amber-600' : 'text-slate-400'
+                }`}>
+                  {syncStatus === 'connected' ? 'Live & Synced' : 
+                   syncStatus === 'connecting' ? `Retrying in ${nextAttemptIn}s...` : 'Offline Mode'}
+                </div>
+                <span className="w-1 h-1 rounded-full bg-slate-200"></span>
                 <span className="text-[10px] font-black text-indigo-600 uppercase tracking-widest">{displayedData.date}</span>
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-4">
-            <div className="hidden sm:flex bg-slate-100 p-1.5 rounded-2xl">
-              <button onClick={() => setDeviceType('laptop')} className={`p-2.5 rounded-xl transition-all ${deviceType === 'laptop' ? 'bg-white shadow-md text-indigo-600 scale-105' : 'text-slate-400 opacity-50'}`}><Monitor size={20} /></button>
-              <button onClick={() => setDeviceType('mobile')} className={`p-2.5 rounded-xl transition-all ${deviceType === 'mobile' ? 'bg-white shadow-md text-indigo-600 scale-105' : 'text-slate-400 opacity-50'}`}><Smartphone size={20} /></button>
+            <div className="hidden sm:flex bg-slate-100 p-1 rounded-xl">
+              <button onClick={() => setDeviceType('laptop')} className={`p-2 rounded-lg transition-all ${deviceType === 'laptop' ? 'bg-white shadow-sm text-indigo-600' : 'text-slate-400'}`}><Monitor size={18} /></button>
+              <button onClick={() => setDeviceType('mobile')} className={`p-2 rounded-lg transition-all ${deviceType === 'mobile' ? 'bg-white shadow-sm text-indigo-600' : 'text-slate-400'}`}><Smartphone size={18} /></button>
             </div>
-            
-            <button onClick={() => setIsSyncModalOpen(true)} className="p-3.5 bg-white border border-slate-100 text-slate-600 hover:bg-slate-50 rounded-2xl transition-all shadow-sm hover:shadow-md relative group">
-              <Settings size={22} className="group-hover:rotate-45 transition-transform" />
-              {syncStatus !== 'connected' && <div className="absolute top-0 right-0 w-3 h-3 bg-rose-500 rounded-full border-2 border-white animate-pulse"></div>}
+            <button onClick={() => setIsSyncModalOpen(true)} className="p-3 bg-white border border-slate-100 text-slate-500 rounded-xl hover:bg-slate-50 transition-all shadow-sm">
+              <Settings size={20} />
             </button>
-            
             {!isViewOnly && deviceType === 'laptop' && (
-              <button onClick={handleDayEnd} className="bg-rose-500 text-white hover:bg-rose-600 px-6 py-3.5 rounded-2xl font-bold text-sm flex items-center gap-2 shadow-lg shadow-rose-100 transition-all active:scale-95">
-                <Zap size={18} fill="currentColor" /> Close Day
+              <button onClick={handleDayEnd} className="bg-rose-500 text-white hover:bg-rose-600 px-6 py-3 rounded-xl font-bold text-sm flex items-center gap-2 shadow-lg shadow-rose-100 transition-all">
+                <RefreshCw size={16} /> End Day
               </button>
             )}
           </div>
         </div>
       </header>
 
-      {errorMessage && (
-        <div className="bg-rose-50 border-b border-rose-100 px-4 py-3 flex items-center justify-center gap-3 animate-in slide-in-from-top duration-300">
-          <AlertCircle size={18} className="text-rose-600" />
-          <p className="text-sm font-bold text-rose-700">{errorMessage}</p>
-          <button onClick={() => setIsSyncModalOpen(true)} className="text-xs font-black uppercase tracking-widest text-rose-800 underline">Change Key</button>
+      {/* Prominent Connectivity Status (For Mobile) */}
+      {deviceType === 'mobile' && syncStatus !== 'connected' && (
+        <div className={`px-4 py-3 text-center border-b transition-all duration-500 ${
+          syncStatus === 'connecting' ? 'bg-amber-50 border-amber-100 text-amber-700' : 'bg-slate-50 border-slate-200 text-slate-500'
+        }`}>
+          <div className="flex items-center justify-center gap-3">
+            {syncStatus === 'connecting' ? <Loader2 size={16} className="animate-spin" /> : <Unlink size={16} />}
+            <p className="text-xs font-black uppercase tracking-widest">
+              {syncStatus === 'connecting' ? `RECONNECTING IN ${nextAttemptIn}S...` : 'HOST OFFLINE - WAITING TO RECONNECT'}
+            </p>
+          </div>
         </div>
       )}
 
@@ -375,15 +398,15 @@ const App: React.FC = () => {
         {/* Market Rates Widget */}
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
           <div className="md:col-span-2 bg-gradient-to-br from-slate-900 to-indigo-950 p-8 rounded-[2.5rem] shadow-2xl shadow-indigo-100 text-white flex justify-between items-center relative overflow-hidden group">
-            <div className="absolute top-0 right-0 w-40 h-40 bg-white/5 rounded-full -mr-20 -mt-20 group-hover:scale-110 transition-transform duration-700"></div>
-            <div>
+            <div className="absolute inset-0 bg-[url('https://www.transparenttextures.com/patterns/carbon-fibre.png')] opacity-10"></div>
+            <div className="relative z-10">
               <div className="flex items-center gap-2 mb-2 opacity-60">
                 <ShieldCheck size={14} className="text-indigo-400" />
                 <span className="text-[10px] font-black uppercase tracking-[0.2em]">Net Drawer Balance</span>
               </div>
               <div className="text-4xl font-black tracking-tight">Rs. {displayedData.totals.drawerBalance.toLocaleString()}</div>
             </div>
-            <div className="p-5 bg-white/10 backdrop-blur-md rounded-3xl border border-white/10 shadow-lg">
+            <div className="relative z-10 p-5 bg-white/10 backdrop-blur-md rounded-3xl border border-white/10 shadow-lg">
               <Zap size={28} className="text-yellow-400" />
             </div>
           </div>
@@ -414,7 +437,7 @@ const App: React.FC = () => {
                 <p className="text-2xl font-black tracking-tight leading-none">{selectedHistoryDate}</p>
               </div>
             </div>
-            <button onClick={() => setSelectedHistoryDate(null)} className="px-6 py-3 bg-white text-indigo-600 rounded-2xl font-black text-sm shadow-xl active:scale-95 transition-all">Return to Live</button>
+            <button onClick={() => setSelectedHistoryDate(null)} className="px-6 py-3 bg-white text-indigo-600 rounded-2xl font-black text-sm shadow-xl transition-all">Back to Live</button>
           </div>
         )}
 
@@ -433,9 +456,9 @@ const App: React.FC = () => {
                 {!isViewOnly && (
                   <button 
                     onClick={() => setState(prev => ({ ...prev, outPartyEntries: [...prev.outPartyEntries, { id: crypto.randomUUID(), date: prev.currentDate, cash: 0, card: 0, paypal: 0 }] }))}
-                    className="group p-3 bg-slate-900 text-white rounded-2xl hover:bg-black transition-all shadow-lg active:scale-90"
+                    className="p-3 bg-slate-900 text-white rounded-2xl hover:bg-black transition-all active:scale-90"
                   >
-                    <PlusCircle size={22} className="group-hover:rotate-90 transition-transform" />
+                    <PlusCircle size={22} />
                   </button>
                 )}
               </div>
@@ -454,14 +477,14 @@ const App: React.FC = () => {
                     {displayedData.outPartyEntries.map(entry => (
                       <tr key={entry.id} className="group hover:bg-slate-50/50 transition-colors">
                         <td className="px-8 py-5"><input type="date" value={entry.date} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'date', e.target.value)} className="bg-transparent font-black text-slate-700 outline-none w-36" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cash || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'cash', Number(e.target.value))} className="w-28 px-4 py-3 bg-slate-100 rounded-xl font-bold text-slate-900 outline-none focus:bg-white focus:ring-2 ring-indigo-100" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.card || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'card', Number(e.target.value))} className="w-28 px-4 py-3 bg-orange-50/80 rounded-xl font-bold text-orange-700 outline-none focus:bg-white focus:ring-2 ring-orange-100" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.paypal || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'paypal', Number(e.target.value))} className="w-28 px-4 py-3 bg-indigo-50/80 rounded-xl font-bold text-indigo-700 outline-none focus:bg-white focus:ring-2 ring-indigo-100" /></td>
-                        {!isViewOnly && <td className="px-8 py-5 text-center"><button onClick={() => setState(prev => ({ ...prev, outPartyEntries: prev.outPartyEntries.filter(e => e.id !== entry.id) }))} className="p-3 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-all"><Trash2 size={18} /></button></td>}
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cash || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'cash', Number(e.target.value))} className="w-28 px-4 py-3 bg-slate-100 rounded-xl font-bold text-slate-900 outline-none focus:bg-white" /></td>
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.card || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'card', Number(e.target.value))} className="w-28 px-4 py-3 bg-orange-50/80 rounded-xl font-bold text-orange-700 outline-none focus:bg-white" /></td>
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.paypal || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'paypal', Number(e.target.value))} className="w-28 px-4 py-3 bg-indigo-50/80 rounded-xl font-bold text-indigo-700 outline-none focus:bg-white" /></td>
+                        {!isViewOnly && <td className="px-8 py-5 text-center"><button onClick={() => setState(prev => ({ ...prev, outPartyEntries: prev.outPartyEntries.filter(e => e.id !== entry.id) }))} className="p-3 text-slate-300 hover:text-rose-500 transition-all"><Trash2 size={18} /></button></td>}
                       </tr>
                     ))}
                     {displayedData.outPartyEntries.length === 0 && (
-                      <tr><td colSpan={5} className="px-8 py-16 text-center text-slate-300 font-bold uppercase tracking-[0.2em] text-xs">No entries for today</td></tr>
+                      <tr><td colSpan={5} className="px-8 py-16 text-center text-slate-300 font-bold uppercase tracking-[0.2em] text-xs italic">No out-party entries today</td></tr>
                     )}
                   </tbody>
                 </table>
@@ -495,17 +518,17 @@ const App: React.FC = () => {
                   <tbody className="divide-y divide-slate-50">
                     {displayedData.section2Entries.map(entry => (
                       <tr key={entry.id} className={`group transition-colors ${entry.isCard ? 'bg-orange-50/30' : entry.isPayPal ? 'bg-indigo-50/30' : ''}`}>
-                        <td className="px-8 py-5"><input type="text" placeholder="#" value={entry.roomNo} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'roomNo', e.target.value)} className="w-14 bg-transparent font-black text-slate-900 outline-none placeholder:text-slate-300" /></td>
-                        <td className="px-8 py-5"><input type="text" placeholder="Entry details..." value={entry.description} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'description', e.target.value)} className="w-full min-w-[250px] bg-transparent font-medium text-slate-600 outline-none placeholder:text-slate-300" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cashIn || ''} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'cashIn', Number(e.target.value))} className="w-32 px-4 py-3 bg-emerald-50 rounded-xl font-bold text-emerald-700 outline-none focus:bg-white focus:ring-2 ring-emerald-100" /></td>
-                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cashOut || ''} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'cashOut', Number(e.target.value))} className="w-32 px-4 py-3 bg-rose-50 rounded-xl font-bold text-rose-700 outline-none focus:bg-white focus:ring-2 ring-rose-100" /></td>
+                        <td className="px-8 py-5"><input type="text" placeholder="#" value={entry.roomNo} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'roomNo', e.target.value)} className="w-14 bg-transparent font-black text-slate-900 outline-none" /></td>
+                        <td className="px-8 py-5"><input type="text" placeholder="Entry details..." value={entry.description} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'description', e.target.value)} className="w-full min-w-[250px] bg-transparent font-medium text-slate-600 outline-none" /></td>
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cashIn || ''} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'cashIn', Number(e.target.value))} className="w-32 px-4 py-3 bg-emerald-50 rounded-xl font-bold text-emerald-700 outline-none focus:bg-white" /></td>
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cashOut || ''} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'cashOut', Number(e.target.value))} className="w-32 px-4 py-3 bg-rose-50 rounded-xl font-bold text-rose-700 outline-none focus:bg-white" /></td>
                         <td className="px-8 py-5">
                            <div className="flex justify-center gap-2">
                               <button onClick={() => !isViewOnly && updateSection2(entry.id, 'isCard', !entry.isCard)} className={`w-10 h-10 rounded-xl flex items-center justify-center font-black transition-all ${entry.isCard ? 'bg-orange-500 text-white shadow-lg' : 'bg-slate-100 text-slate-400 opacity-50'}`}>C</button>
                               <button onClick={() => !isViewOnly && updateSection2(entry.id, 'isPayPal', !entry.isPayPal)} className={`w-10 h-10 rounded-xl flex items-center justify-center font-black transition-all ${entry.isPayPal ? 'bg-indigo-600 text-white shadow-lg' : 'bg-slate-100 text-slate-400 opacity-50'}`}>P</button>
                            </div>
                         </td>
-                        {!isViewOnly && <td className="px-8 py-5 text-center"><button onClick={() => setState(prev => ({ ...prev, section2Entries: prev.section2Entries.filter(e => e.id !== entry.id) }))} className="p-3 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-all"><Trash2 size={18} /></button></td>}
+                        {!isViewOnly && <td className="px-8 py-5 text-center"><button onClick={() => setState(prev => ({ ...prev, section2Entries: prev.section2Entries.filter(e => e.id !== entry.id) }))} className="p-3 text-slate-300 hover:text-rose-500 transition-all"><Trash2 size={18} /></button></td>}
                       </tr>
                     ))}
                   </tbody>
@@ -548,12 +571,12 @@ const App: React.FC = () => {
 
                 <div className="h-px bg-slate-100 my-4"></div>
 
-                <div className="p-6 bg-orange-50/50 rounded-3xl border border-orange-100">
-                  <span className="text-[10px] font-black text-orange-600 uppercase tracking-widest block mb-1">Digital: Combined Cards</span>
+                <div className="p-5 bg-orange-50/50 rounded-2xl">
+                  <span className="text-[10px] font-black text-orange-600 uppercase tracking-widest block mb-1">Cards Total</span>
                   <p className="text-xl font-black text-orange-950">Rs. {displayedData.totals.combinedCard.toLocaleString()}</p>
                 </div>
-                <div className="p-6 bg-indigo-50/50 rounded-3xl border border-indigo-100">
-                  <span className="text-[10px] font-black text-indigo-600 uppercase tracking-widest block mb-1">Digital: Combined PayPal</span>
+                <div className="p-5 bg-indigo-50/50 rounded-2xl">
+                  <span className="text-[10px] font-black text-indigo-600 uppercase tracking-widest block mb-1">PayPal Total</span>
                   <p className="text-xl font-black text-indigo-950">Rs. {displayedData.totals.combinedPayPal.toLocaleString()}</p>
                 </div>
               </div>
@@ -575,7 +598,7 @@ const App: React.FC = () => {
                     <button 
                       key={record.date}
                       onClick={() => setSelectedHistoryDate(record.date)}
-                      className={`w-full p-5 rounded-2xl border text-left transition-all group ${selectedHistoryDate === record.date ? 'bg-slate-900 border-slate-900 text-white shadow-xl translate-x-1' : 'bg-slate-50/50 border-transparent hover:border-slate-200 text-slate-600 hover:bg-white hover:translate-x-1'}`}
+                      className={`w-full p-5 rounded-2xl border text-left transition-all group ${selectedHistoryDate === record.date ? 'bg-slate-900 border-slate-900 text-white shadow-xl' : 'bg-slate-50 border-transparent hover:border-slate-200 text-slate-600'}`}
                     >
                       <div className="flex justify-between items-center mb-2">
                         <span className="font-black text-sm">{record.date}</span>
@@ -592,10 +615,17 @@ const App: React.FC = () => {
         </div>
       </main>
 
-      {/* Sync Status Banner for Mobile */}
-      {deviceType === 'mobile' && syncStatus === 'connected' && (
-        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 px-8 py-4 bg-emerald-600 text-white rounded-[2rem] shadow-2xl flex items-center gap-3 font-black text-xs animate-bounce z-50 ring-4 ring-white">
-          <CloudSync size={20} /> LIVE CLOUD SYNC ACTIVE
+      {/* Sync Status Floating Pill for Mobile */}
+      {deviceType === 'mobile' && (
+        <div className={`fixed bottom-32 left-1/2 -translate-x-1/2 px-8 py-4 rounded-[2rem] shadow-2xl flex items-center gap-3 font-black text-[10px] z-50 ring-4 ring-white transition-all duration-500 ${
+          syncStatus === 'connected' ? 'bg-emerald-600 text-white animate-bounce' : 
+          syncStatus === 'connecting' ? 'bg-amber-500 text-white animate-pulse-slow' : 'bg-slate-700 text-slate-300'
+        }`}>
+          {syncStatus === 'connected' ? <CloudSync size={20} /> : <Loader2 size={20} className="animate-spin" />}
+          <span className="uppercase tracking-widest">
+            {syncStatus === 'connected' ? 'SECURE LIVE SYNC ACTIVE' : 
+             syncStatus === 'connecting' ? `RECONNECTING IN ${nextAttemptIn}S` : 'VAULT OFFLINE'}
+          </span>
         </div>
       )}
 
@@ -630,15 +660,15 @@ const App: React.FC = () => {
       <footer className="bg-slate-50/50 border-t border-slate-100 p-8 mt-auto">
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-6">
           <div className="flex items-center gap-3 text-slate-300 text-[10px] font-black uppercase tracking-[0.3em]">
-            <FileText size={16} /> Shivas Beach Cabanas Management
+            <FileText size={16} /> SBC Internal Management
           </div>
           <div className="flex items-center gap-8">
             <div className="flex items-center gap-2">
-              <div className={`w-2.5 h-2.5 rounded-full bg-emerald-500 status-pulse`}></div>
+              <div className={`w-2.5 h-2.5 rounded-full ${syncStatus === 'connected' ? 'bg-emerald-500 status-pulse-green' : 'bg-slate-300'}`}></div>
               <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Secure Cloud Active</span>
             </div>
             <div className="text-[10px] font-black text-indigo-600 bg-white border border-slate-200 px-5 py-2 rounded-2xl shadow-sm">
-              SBC VAULT v3.2 PRO
+              SBC VAULT PRO v3.5
             </div>
           </div>
         </div>
