@@ -2,11 +2,11 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { AppState, OutPartyEntry, Section2Entry, ExchangeRates, DailyRecord } from './types';
 import { fetchExchangeRates } from './services/geminiService';
 import { 
-  PlusCircle, Trash2, RefreshCw, Monitor, Smartphone, Lock, Unlock, Calendar,
-  Wifi, QrCode, X, Zap, CheckCircle2, History, ChevronLeft, ArrowRight,
+  PlusCircle, Trash2, RefreshCw, Monitor, Smartphone,
+  Wifi, Zap, CheckCircle2, History, ArrowRight,
   TrendingUp, FileText, Settings, Database, CloudSync, LayoutDashboard,
-  ShieldCheck, AlertCircle, RefreshCcw, ArrowDownCircle, ArrowUpCircle,
-  Loader2, Link2, Unlink
+  ShieldCheck, RefreshCcw, ArrowDownCircle, ArrowUpCircle,
+  Loader2, Unlink
 } from 'lucide-react';
 import Peer, { DataConnection } from 'peerjs';
 
@@ -15,9 +15,9 @@ const SYNC_KEY_STORAGE = 'sbc_sync_secret';
 
 /**
  * PeerJS ID constraints: alphanumeric, -, or _
- * We lowercase and remove everything else to prevent "invalid ID" errors.
+ * Using strict lowercase alphanumeric and hyphen for maximum compatibility.
  */
-const sanitizeId = (id: string) => id.trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
+const sanitizeId = (id: string) => id.trim().toLowerCase().replace(/[^a-z0-9-]/g, '') || 'default-vault';
 
 const MIN_RECONNECT_DELAY = 2000;
 const MAX_RECONNECT_DELAY = 60000;
@@ -69,7 +69,7 @@ const App: React.FC = () => {
     conn.on('open', () => {
       setConnections([conn]);
       setSyncStatus('connected');
-      setReconnectDelay(MIN_RECONNECT_DELAY); // Reset backoff on success
+      setReconnectDelay(MIN_RECONNECT_DELAY); 
       setNextAttemptIn(0);
       setErrorMessage(null);
     });
@@ -78,22 +78,16 @@ const App: React.FC = () => {
       setState(data as AppState);
     });
     
-    conn.on('close', () => {
-      handleDisconnection(hostId);
-    });
-    
-    conn.on('error', (err) => {
-      console.error('Connection error:', err);
-      handleDisconnection(hostId);
-    });
-  }, [deviceType]);
+    conn.on('close', () => handleDisconnection(hostId));
+    conn.on('error', () => handleDisconnection(hostId));
+  }, [deviceType, syncStatus]);
 
   const handleDisconnection = (hostId: string) => {
     setConnections([]);
-    if (syncStatus !== 'connected') return;
-    
-    setSyncStatus('disconnected');
-    scheduleReconnect(hostId);
+    if (syncStatus === 'connected') {
+      setSyncStatus('disconnected');
+      scheduleReconnect(hostId);
+    }
   };
 
   const scheduleReconnect = (hostId: string) => {
@@ -101,7 +95,6 @@ const App: React.FC = () => {
     if (countdownIntervalRef.current) clearInterval(countdownIntervalRef.current);
 
     const delay = reconnectDelay;
-    // Exponential backoff
     setReconnectDelay(prev => Math.min(prev * 1.5, MAX_RECONNECT_DELAY)); 
     
     let secondsLeft = Math.ceil(delay / 1000);
@@ -118,7 +111,6 @@ const App: React.FC = () => {
     }, delay);
   };
 
-  // Peer Initialization
   const initPeer = useCallback((key: string) => {
     const cleanKey = sanitizeId(key);
     if (!cleanKey) return;
@@ -135,11 +127,10 @@ const App: React.FC = () => {
     peer.on('open', (id) => {
       setPeerId(id);
       setErrorMessage(null);
-      
       if (deviceType === 'mobile') {
         attemptConnection(hostId);
       } else {
-        setSyncStatus('disconnected'); // Laptop sits and waits for incoming
+        setSyncStatus('disconnected');
       }
     });
 
@@ -156,11 +147,9 @@ const App: React.FC = () => {
 
     peer.on('error', (err) => {
       console.error('Peer error:', err);
-      if (err.type === 'invalid-id' || err.message.includes('ID')) {
+      if (err.type === 'invalid-id') {
         setSyncStatus('error');
-        setErrorMessage("Invalid character in sync key. Use letters, numbers, and hyphens only.");
-      } else {
-        setSyncStatus('error');
+        setErrorMessage("Invalid sync key. Only letters and numbers allowed.");
       }
     });
   }, [deviceType, state, connections.length, attemptConnection]);
@@ -173,7 +162,6 @@ const App: React.FC = () => {
     };
   }, [syncKey, deviceType]);
 
-  // Handle Visibility Change for instant re-sync
   useEffect(() => {
     const handleVisibility = () => {
       if (document.visibilityState === 'visible' && syncKey && deviceType === 'mobile' && syncStatus !== 'connected') {
@@ -185,7 +173,6 @@ const App: React.FC = () => {
     return () => document.removeEventListener('visibilitychange', handleVisibility);
   }, [syncKey, deviceType, syncStatus, attemptConnection]);
 
-  // Local Storage and State Push
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     if (connections.length > 0) {
@@ -203,7 +190,6 @@ const App: React.FC = () => {
     }
   };
 
-  // Rates Fetching
   useEffect(() => {
     const getRates = async () => {
       const rates = await fetchExchangeRates();
@@ -214,7 +200,6 @@ const App: React.FC = () => {
     return () => clearInterval(interval);
   }, []);
 
-  // Calculation Logic
   const currentCalculations = useMemo(() => {
     const outParty = state.outPartyEntries;
     const section2 = state.section2Entries;
@@ -388,7 +373,7 @@ const App: React.FC = () => {
         {/* Market Rates Widget */}
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
           <div className="md:col-span-2 bg-gradient-to-br from-slate-900 to-indigo-950 p-8 rounded-[2.5rem] shadow-2xl shadow-indigo-100 text-white flex justify-between items-center relative overflow-hidden group">
-            <div className="absolute inset-0 bg-[url('https://www.transparenttextures.com/patterns/carbon-fibre.png')] opacity-10"></div>
+            <div className="absolute inset-0 bg-black/5 opacity-10"></div>
             <div className="relative z-10">
               <div className="flex items-center gap-2 mb-2 opacity-60">
                 <ShieldCheck size={14} className="text-indigo-400" />
@@ -473,9 +458,6 @@ const App: React.FC = () => {
                         {!isViewOnly && <td className="px-8 py-5 text-center"><button onClick={() => setState(prev => ({ ...prev, outPartyEntries: prev.outPartyEntries.filter(e => e.id !== entry.id) }))} className="p-3 text-slate-300 hover:text-rose-500 transition-all"><Trash2 size={18} /></button></td>}
                       </tr>
                     ))}
-                    {displayedData.outPartyEntries.length === 0 && (
-                      <tr><td colSpan={5} className="px-8 py-16 text-center text-slate-300 font-bold uppercase tracking-[0.2em] text-xs italic">No entries for today</td></tr>
-                    )}
                   </tbody>
                 </table>
               </div>
@@ -530,7 +512,7 @@ const App: React.FC = () => {
                     onClick={() => setState(prev => ({ ...prev, section2Entries: [...prev.section2Entries, { id: crypto.randomUUID(), date: prev.currentDate, isCard: false, isPayPal: false, roomNo: '', description: '', cashIn: 0, cashOut: 0 }] }))}
                     className="flex items-center gap-4 px-10 py-5 bg-white border border-slate-200 rounded-3xl font-black text-slate-900 shadow-sm hover:shadow-xl hover:-translate-y-1 transition-all active:scale-95 group"
                   >
-                    <PlusCircle size={24} className="text-indigo-600" /> Add New Ledger Entry
+                    <PlusCircle size={24} className="text-indigo-600" /> Add New Entry
                   </button>
                 </div>
               )}
@@ -545,7 +527,7 @@ const App: React.FC = () => {
               <div className="space-y-6">
                 <div className="p-6 bg-emerald-50/50 rounded-3xl border border-emerald-100">
                    <div className="flex justify-between items-center mb-1">
-                      <span className="text-[10px] font-black text-emerald-600 uppercase tracking-widest">Total Inflow</span>
+                      <span className="text-[10px] font-black text-emerald-600 uppercase tracking-widest">Total In</span>
                       <ArrowUpCircle size={16} className="text-emerald-500" />
                    </div>
                    <p className="text-2xl font-black text-emerald-950">Rs. {displayedData.totals.totalCashIn.toLocaleString()}</p>
@@ -553,7 +535,7 @@ const App: React.FC = () => {
                 
                 <div className="p-6 bg-rose-50/50 rounded-3xl border border-rose-100">
                    <div className="flex justify-between items-center mb-1">
-                      <span className="text-[10px] font-black text-rose-600 uppercase tracking-widest">Total Outflow</span>
+                      <span className="text-[10px] font-black text-rose-600 uppercase tracking-widest">Total Out</span>
                       <ArrowDownCircle size={16} className="text-rose-500" />
                    </div>
                    <p className="text-2xl font-black text-rose-950">Rs. {displayedData.totals.totalCashOut.toLocaleString()}</p>
@@ -578,34 +560,26 @@ const App: React.FC = () => {
                 <span className="text-[10px] font-black bg-slate-100 text-slate-500 px-3 py-1 rounded-full">{state.history.length}</span>
               </div>
               <div className="space-y-3 max-h-[400px] overflow-y-auto custom-scrollbar pr-2">
-                {state.history.length === 0 ? (
-                  <div className="py-12 text-center">
-                    <History size={40} className="mx-auto text-slate-100 mb-4" />
-                    <p className="text-xs text-slate-300 font-bold uppercase tracking-widest">Vault is empty</p>
-                  </div>
-                ) : (
-                  state.history.map(record => (
-                    <button 
-                      key={record.date}
-                      onClick={() => setSelectedHistoryDate(record.date)}
-                      className={`w-full p-5 rounded-2xl border text-left transition-all group ${selectedHistoryDate === record.date ? 'bg-slate-900 border-slate-900 text-white shadow-xl' : 'bg-slate-50 border-transparent hover:border-slate-200 text-slate-600'}`}
-                    >
-                      <div className="flex justify-between items-center mb-2">
-                        <span className="font-black text-sm">{record.date}</span>
-                        <ArrowRight size={16} className={`transition-transform group-hover:translate-x-1 ${selectedHistoryDate === record.date ? 'text-white' : 'text-slate-300'}`} />
-                      </div>
-                      <p className={`text-[10px] font-black tracking-widest uppercase ${selectedHistoryDate === record.date ? 'text-indigo-300' : 'text-slate-400'}`}>Rs. {record.closingBalance.toLocaleString()}</p>
-                    </button>
-                  ))
-                )}
+                {state.history.map(record => (
+                  <button 
+                    key={record.date}
+                    onClick={() => setSelectedHistoryDate(record.date)}
+                    className={`w-full p-5 rounded-2xl border text-left transition-all group ${selectedHistoryDate === record.date ? 'bg-slate-900 border-slate-900 text-white shadow-xl' : 'bg-slate-50 border-transparent hover:border-slate-200 text-slate-600'}`}
+                  >
+                    <div className="flex justify-between items-center mb-2">
+                      <span className="font-black text-sm">{record.date}</span>
+                      <ArrowRight size={16} className={`transition-transform group-hover:translate-x-1 ${selectedHistoryDate === record.date ? 'text-white' : 'text-slate-300'}`} />
+                    </div>
+                    <p className={`text-[10px] font-black tracking-widest uppercase ${selectedHistoryDate === record.date ? 'text-indigo-300' : 'text-slate-400'}`}>Rs. {record.closingBalance.toLocaleString()}</p>
+                  </button>
+                ))}
               </div>
             </div>
-
           </div>
         </div>
       </main>
 
-      {/* Mobile-Only Prominent Sync Pill */}
+      {/* Mobile-Only Status Pill */}
       {deviceType === 'mobile' && (
         <div className={`fixed bottom-32 left-1/2 -translate-x-1/2 px-8 py-4 rounded-[2rem] shadow-2xl flex items-center gap-3 font-black text-[10px] z-50 ring-4 ring-white transition-all duration-500 ${
           syncStatus === 'connected' ? 'bg-emerald-600 text-white animate-bounce' : 
@@ -634,7 +608,7 @@ const App: React.FC = () => {
             onClick={() => handleDayEnd()}
             className="w-20 h-20 bg-rose-500 rounded-[2.5rem] flex items-center justify-center text-white shadow-2xl shadow-rose-200 -mt-16 border-[6px] border-white active:scale-90 transition-all group"
           >
-            <RefreshCcw size={32} strokeWidth={2.5} className="group-active:rotate-180 transition-transform duration-500" />
+            <RefreshCcw size={32} strokeWidth={2.5} />
           </button>
           
           <button 
@@ -650,15 +624,12 @@ const App: React.FC = () => {
       <footer className="bg-slate-50/50 border-t border-slate-100 p-8 mt-auto">
         <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-6">
           <div className="flex items-center gap-3 text-slate-300 text-[10px] font-black uppercase tracking-[0.3em]">
-            <FileText size={16} /> Shivas Beach Cabanas Internal
+            <FileText size={16} /> SBC Management System
           </div>
           <div className="flex items-center gap-8">
-            <div className="flex items-center gap-2">
-              <div className={`w-2.5 h-2.5 rounded-full ${syncStatus === 'connected' ? 'bg-emerald-500 status-pulse-green' : 'bg-slate-300'}`}></div>
-              <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Secure Cloud Active</span>
-            </div>
-            <div className="text-[10px] font-black text-indigo-600 bg-white border border-slate-200 px-5 py-2 rounded-2xl shadow-sm">
-              SBC VAULT PRO v3.6
+            <div className={`w-2.5 h-2.5 rounded-full ${syncStatus === 'connected' ? 'bg-emerald-500 status-pulse-green' : 'bg-slate-300'}`}></div>
+            <div className="text-[10px] font-black text-indigo-600 bg-white border border-slate-200 px-5 py-2 rounded-2xl">
+              SBC VAULT PRO v3.7
             </div>
           </div>
         </div>
