@@ -1,12 +1,12 @@
-
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
   define: {
-    'process.env.API_KEY': JSON.stringify(process.env.API_KEY),
-    'global': 'window', // Fix for PeerJS dependency
+    // Vite will replace these strings at build time
+    'process.env.API_KEY': JSON.stringify(process.env.API_KEY || ''),
+    'global': 'window', // Fix for PeerJS
   },
   server: {
     port: 3000,
@@ -14,5 +14,6 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     target: 'esnext',
+    sourcemap: false,
   },
 });
