@@ -1,46 +1,38 @@
-
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { AppState, OutPartyEntry, Section2Entry, ExchangeRates, DailyRecord } from './types';
 import { fetchExchangeRates } from './services/geminiService';
 import { 
-  PlusCircle, 
-  Trash2, 
-  RefreshCw, 
-  Monitor, 
-  Smartphone, 
-  Lock, 
-  Unlock, 
-  Calendar,
-  ExternalLink,
-  Wifi,
-  QrCode,
-  X,
-  Zap,
-  CheckCircle2,
-  History,
-  ChevronLeft,
-  ArrowRight,
-  TrendingUp,
-  FileText
+  PlusCircle, Trash2, RefreshCw, Monitor, Smartphone, Lock, Unlock, Calendar,
+  Wifi, QrCode, X, Zap, CheckCircle2, History, ChevronLeft, ArrowRight,
+  TrendingUp, FileText, Settings, Database, CloudSync, LayoutDashboard,
+  ShieldCheck, AlertCircle, RefreshCcw, ArrowDownCircle, ArrowUpCircle
 } from 'lucide-react';
 import Peer, { DataConnection } from 'peerjs';
 
-const STORAGE_KEY = 'shivas_beach_cabanas_state_v2';
+const STORAGE_KEY = 'sbc_pro_vault_v3';
+const SYNC_KEY_STORAGE = 'sbc_sync_secret';
+
+// Helper to ensure Peer ID is valid (only alphanumeric, hyphens, and underscores)
+const sanitizeId = (id: string) => id.trim().replace(/[^A-Za-z0-9-_]/g, '');
 
 const App: React.FC = () => {
-  const [deviceType, setDeviceType] = useState<'laptop' | 'mobile'>('laptop');
+  const [deviceType, setDeviceType] = useState<'laptop' | 'mobile'>(
+    window.innerWidth < 768 ? 'mobile' : 'laptop'
+  );
   const [exchangeRates, setExchangeRates] = useState<(ExchangeRates & { sources?: any[] }) | null>(null);
-  const [isSyncing, setIsSyncing] = useState(false);
+  const [activeTab, setActiveTab] = useState<'entries' | 'history' | 'stats'>('entries');
   
-  // PeerJS State
+  // Persistence & Sync
+  const [syncKey, setSyncKey] = useState<string>(() => localStorage.getItem(SYNC_KEY_STORAGE) || '');
   const [peerId, setPeerId] = useState<string>('');
-  const [targetPeerId, setTargetPeerId] = useState<string>('');
   const [connections, setConnections] = useState<DataConnection[]>([]);
-  const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
-  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isSyncModalOpen, setIsSyncModalOpen] = useState(!localStorage.getItem(SYNC_KEY_STORAGE));
   const [selectedHistoryDate, setSelectedHistoryDate] = useState<string | null>(null);
-  const [syncStatus, setSyncStatus] = useState<'idle' | 'hosting' | 'connected'>('idle');
+  const [syncStatus, setSyncStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'error'>('disconnected');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  
   const peerRef = useRef<Peer | null>(null);
+  const reconnectInterval = useRef<any>(null);
 
   const initialAppState: AppState = {
     outPartyEntries: [],
@@ -55,43 +47,144 @@ const App: React.FC = () => {
     return saved ? JSON.parse(saved) : initialAppState;
   });
 
-  const isViewOnly = deviceType === 'mobile' || !!selectedHistoryDate;
+  const isViewOnly = !!selectedHistoryDate;
 
-  // Sync Logic
-  useEffect(() => {
-    const peer = new Peer();
+  // Sync Logic: Persistent ID Generation
+  const initPeer = useCallback((key: string) => {
+    const cleanKey = sanitizeId(key);
+    if (!cleanKey) return;
+    
+    // PeerJS IDs must be alphanumeric, -, or _
+    const hostId = `sbc-host-${cleanKey.toLowerCase()}`;
+    const clientId = `sbc-client-${cleanKey.toLowerCase()}-${Math.floor(Math.random() * 9999)}`;
+    const myId = deviceType === 'laptop' ? hostId : clientId;
+
+    if (peerRef.current) {
+      peerRef.current.destroy();
+    }
+
+    const peer = new Peer(myId);
     peerRef.current = peer;
-    peer.on('open', (id) => setPeerId(id));
-    peer.on('connection', (conn) => {
-      setConnections(prev => [...prev, conn]);
-      setSyncStatus('hosting');
-    });
-    return () => peer.destroy();
-  }, []);
 
+    peer.on('open', (id) => {
+      setPeerId(id);
+      setSyncStatus('connecting');
+      setErrorMessage(null);
+      
+      if (deviceType === 'mobile') {
+        attemptConnection(hostId);
+      }
+    });
+
+    peer.on('connection', (conn) => {
+      setConnections(prev => {
+        // Prevent duplicate connections from same peer
+        if (prev.some(p => p.peer === conn.peer)) return prev;
+        return [...prev, conn];
+      });
+      setSyncStatus('connected');
+      
+      conn.on('open', () => conn.send(state));
+      
+      conn.on('data', (data: any) => {
+        // Any device can push updates to keep everyone in sync
+        setState(data as AppState);
+      });
+
+      conn.on('close', () => {
+        setConnections(prev => prev.filter(c => c.peer !== conn.peer));
+        if (connections.length <= 1) setSyncStatus('connecting');
+      });
+    });
+
+    peer.on('error', (err) => {
+      console.error('Peer error:', err);
+      if (err.type === 'peer-unavailable') {
+        setSyncStatus('disconnected');
+      } else if (err.type === 'invalid-id') {
+        setSyncStatus('error');
+        setErrorMessage("Invalid characters in your Sync Key. Use only letters and numbers.");
+      } else {
+        setSyncStatus('error');
+        setErrorMessage(err.message);
+      }
+    });
+  }, [deviceType, state, connections.length]);
+
+  const attemptConnection = (hostId: string) => {
+    if (!peerRef.current || deviceType !== 'mobile') return;
+    
+    const conn = peerRef.current.connect(hostId, {
+      reliable: true
+    });
+    
+    conn.on('open', () => {
+      setConnections([conn]);
+      setSyncStatus('connected');
+    });
+    
+    conn.on('data', (data: any) => {
+      setState(data as AppState);
+    });
+    
+    conn.on('close', () => {
+      setSyncStatus('disconnected');
+      setConnections([]);
+    });
+    
+    conn.on('error', (err) => {
+      console.error('Connection error:', err);
+      setSyncStatus('disconnected');
+    });
+  };
+
+  useEffect(() => {
+    if (syncKey) {
+      initPeer(syncKey);
+      
+      // Heartbeat/Auto-reconnect for mobile
+      if (deviceType === 'mobile') {
+        reconnectInterval.current = setInterval(() => {
+          if (syncStatus === 'disconnected' || connections.length === 0) {
+            attemptConnection(`sbc-host-${sanitizeId(syncKey).toLowerCase()}`);
+          }
+        }, 5000);
+      }
+    }
+    return () => clearInterval(reconnectInterval.current);
+  }, [syncKey, deviceType, syncStatus]);
+
+  // Handle Visibility Change for Re-sync (Instant reconnect when app is opened)
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && syncKey && deviceType === 'mobile') {
+        attemptConnection(`sbc-host-${sanitizeId(syncKey).toLowerCase()}`);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [syncKey, deviceType]);
+
+  // Local Storage and State Push
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    setIsSyncing(true);
-    if (deviceType === 'laptop' && connections.length > 0) {
+    
+    // Broadcast state changes
+    if (connections.length > 0) {
       connections.forEach(conn => {
         if (conn.open) conn.send(state);
       });
     }
-    const timer = setTimeout(() => setIsSyncing(false), 800);
-    return () => clearTimeout(timer);
-  }, [state, connections, deviceType]);
+  }, [state, connections]);
 
-  const connectToHost = () => {
-    if (!targetPeerId || !peerRef.current) return;
-    const conn = peerRef.current.connect(targetPeerId);
-    conn.on('open', () => {
-      setConnections([conn]);
-      setSyncStatus('connected');
+  const saveSyncKey = (val: string) => {
+    const clean = val.trim();
+    if (clean) {
+      setSyncKey(clean);
+      localStorage.setItem(SYNC_KEY_STORAGE, clean);
       setIsSyncModalOpen(false);
-    });
-    conn.on('data', (data: any) => {
-      setState(data as AppState);
-    });
+      setErrorMessage(null);
+    }
   };
 
   // Rates Fetching
@@ -101,16 +194,16 @@ const App: React.FC = () => {
       setExchangeRates(rates);
     };
     getRates();
-    const interval = setInterval(getRates, 300000);
+    const interval = setInterval(getRates, 300000); // 5 mins
     return () => clearInterval(interval);
   }, []);
 
   // Calculation Logic
-  const getCalculationsForEntries = (
-    outParty: OutPartyEntry[], 
-    section2: Section2Entry[], 
-    prevBalance: number
-  ) => {
+  const currentCalculations = useMemo(() => {
+    const outParty = state.outPartyEntries;
+    const section2 = state.section2Entries;
+    const prevBalance = state.finalBalanceFromPreviousDay;
+
     const opCash = outParty.reduce((sum, e) => sum + Number(e.cash || 0), 0);
     const opCard = outParty.reduce((sum, e) => sum + Number(e.card || 0), 0);
     const opPayPal = outParty.reduce((sum, e) => sum + Number(e.paypal || 0), 0);
@@ -138,12 +231,7 @@ const App: React.FC = () => {
       combinedPayPal: opPayPal + s2PayPal,
       drawerBalance: totalIn - totalOut
     };
-  };
-
-  const currentCalculations = useMemo(() => 
-    getCalculationsForEntries(state.outPartyEntries, state.section2Entries, state.finalBalanceFromPreviousDay),
-    [state]
-  );
+  }, [state]);
 
   const displayedData = useMemo(() => {
     if (selectedHistoryDate) {
@@ -160,7 +248,7 @@ const App: React.FC = () => {
   }, [selectedHistoryDate, state, currentCalculations]);
 
   const handleDayEnd = () => {
-    if (isViewOnly || !window.confirm("End Day? This saves today's record and carries over the balance.")) return;
+    if (isViewOnly || !window.confirm("Safe End? Today's record will be archived and balance carried forward.")) return;
     
     const record: DailyRecord = {
       date: state.currentDate,
@@ -173,7 +261,7 @@ const App: React.FC = () => {
 
     setState(prev => ({
       ...prev,
-      history: [record, ...prev.history].slice(0, 100), // Keep last 100 days
+      history: [record, ...prev.history].slice(0, 100),
       outPartyEntries: [],
       section2Entries: [],
       finalBalanceFromPreviousDay: currentCalculations.drawerBalance,
@@ -190,246 +278,368 @@ const App: React.FC = () => {
     setState(prev => ({ ...prev, section2Entries: prev.section2Entries.map(e => e.id === id ? { ...e, [field]: value } : e) }));
   };
 
-  return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
-      
-      {/* Modals: Sync & History */}
-      {isSyncModalOpen && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-          <div className="bg-white rounded-3xl w-full max-w-md shadow-2xl relative border border-slate-200 p-8 text-center">
-            <button onClick={() => setIsSyncModalOpen(false)} className="absolute top-4 right-4 text-slate-400"><X size={24} /></button>
-            <div className="w-16 h-16 bg-indigo-100 text-indigo-600 rounded-2xl flex items-center justify-center mx-auto mb-4"><Wifi size={32} /></div>
-            <h3 className="text-xl font-bold mb-6">Multi-Device Live Sync</h3>
-            {deviceType === 'laptop' ? (
-              <div className="space-y-4">
-                <div className="p-4 bg-slate-50 rounded-xl border-2 border-dashed border-slate-200 font-mono text-xl font-black text-indigo-600 tracking-wider">
-                  {peerId || '...'}
-                </div>
-                {peerId && <img src={`https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${peerId}`} className="mx-auto w-40 h-40 border p-2 bg-white rounded-xl" />}
-                <p className="text-xs text-slate-400">Scan code on Android/iPhone to link live.</p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <input value={targetPeerId} onChange={e => setTargetPeerId(e.target.value)} placeholder="Laptop Sync ID" className="w-full px-4 py-3 bg-slate-100 rounded-xl text-center font-bold" />
-                <button onClick={connectToHost} className="w-full bg-indigo-600 text-white py-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-lg"><Zap size={18} /> Connect Now</button>
-              </div>
-            )}
-          </div>
-        </div>
-      )}
+  const getSyncColor = () => {
+    if (syncStatus === 'connected') return 'bg-green-500';
+    if (syncStatus === 'connecting') return 'bg-amber-500';
+    if (syncStatus === 'error') return 'bg-rose-500';
+    return 'bg-slate-400';
+  };
 
-      {isHistoryOpen && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-          <div className="bg-white rounded-3xl w-full max-w-xl shadow-2xl relative border border-slate-200 overflow-hidden flex flex-col max-h-[80vh]">
-            <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50">
-               <h3 className="text-xl font-bold text-slate-800 flex items-center gap-2"><History size={20} className="text-indigo-600" /> Daily History</h3>
-               <button onClick={() => setIsHistoryOpen(false)} className="text-slate-400"><X size={24} /></button>
+  return (
+    <div className={`min-h-screen flex flex-col ${deviceType === 'laptop' ? 'bg-[#fcfdfe]' : 'bg-white'}`}>
+      
+      {/* Sync Key Setup Modal */}
+      {isSyncModalOpen && (
+        <div className="fixed inset-0 z-[200] flex items-center justify-center p-6 bg-slate-900/60 backdrop-blur-xl animate-in fade-in duration-300">
+          <div className="bg-white rounded-[2.5rem] w-full max-w-sm p-8 shadow-2xl border border-white/40 text-center scale-up animate-in zoom-in-95 duration-300">
+            <div className="w-24 h-24 bg-gradient-to-br from-indigo-500 to-blue-600 rounded-[2rem] flex items-center justify-center mx-auto mb-8 text-white shadow-xl shadow-indigo-200">
+              <CloudSync size={44} strokeWidth={1.5} />
             </div>
-            <div className="flex-1 overflow-y-auto p-4 custom-scrollbar space-y-2">
+            <h3 className="text-3xl font-extrabold text-slate-900 mb-3 tracking-tight">Sync Your Vault</h3>
+            <p className="text-slate-500 text-sm mb-10 leading-relaxed px-2">Use a simple secret key (like 'shivas123') to link all your devices together instantly.</p>
+            
+            <div className="space-y-5">
+              <div className="relative">
+                <input 
+                  autoFocus
+                  type="text"
+                  placeholder="Secret Sync Key" 
+                  className="w-full px-8 py-5 bg-slate-50 rounded-2xl border-2 border-slate-100 focus:border-indigo-500 focus:bg-white transition-all outline-none font-bold text-center uppercase tracking-widest placeholder:text-slate-300"
+                  onKeyDown={(e) => e.key === 'Enter' && saveSyncKey((e.target as HTMLInputElement).value)}
+                  defaultValue={syncKey}
+                />
+              </div>
               <button 
-                onClick={() => { setSelectedHistoryDate(null); setIsHistoryOpen(false); }}
-                className={`w-full p-4 rounded-2xl border text-left flex justify-between items-center transition-all ${!selectedHistoryDate ? 'bg-indigo-50 border-indigo-200' : 'bg-white hover:bg-slate-50 border-slate-100'}`}
+                onClick={() => saveSyncKey((document.querySelector('input') as HTMLInputElement).value)}
+                className="w-full bg-slate-900 hover:bg-black text-white py-5 rounded-2xl font-bold shadow-2xl transition-all flex items-center justify-center gap-3 active:scale-95 group"
               >
-                <div>
-                  <div className="font-bold text-slate-800">Current Day (Live)</div>
-                  <div className="text-xs text-slate-400 font-bold">{state.currentDate}</div>
-                </div>
-                <ArrowRight size={18} className="text-indigo-400" />
+                Connect Devices <ArrowRight size={20} className="group-hover:translate-x-1 transition-transform" />
               </button>
-              <div className="h-[1px] bg-slate-100 my-4"></div>
-              {state.history.length === 0 ? (
-                <div className="text-center py-10 text-slate-400 text-sm font-bold">No historical records found.</div>
-              ) : (
-                state.history.map(record => (
-                  <button 
-                    key={record.date}
-                    onClick={() => { setSelectedHistoryDate(record.date); setIsHistoryOpen(false); }}
-                    className={`w-full p-4 rounded-2xl border text-left flex justify-between items-center transition-all ${selectedHistoryDate === record.date ? 'bg-indigo-50 border-indigo-200' : 'bg-white hover:bg-slate-50 border-slate-100'}`}
-                  >
-                    <div>
-                      <div className="font-bold text-slate-800">{record.date}</div>
-                      <div className="text-xs text-slate-900 font-bold">Closing Balance: <span className="font-black text-green-700">Rs. {record.closingBalance.toLocaleString()}</span></div>
-                    </div>
-                    <ArrowRight size={18} className="text-slate-400" />
-                  </button>
-                ))
-              )}
             </div>
           </div>
         </div>
       )}
 
       {/* Header */}
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-50 px-4 py-3 shadow-sm">
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 bg-indigo-600 rounded-xl flex items-center justify-center text-white font-bold shadow-lg">SBC</div>
+      <header className="sticky top-0 z-50 glass border-b border-slate-200/50 px-4 md:px-10 py-5">
+        <div className="max-w-7xl mx-auto flex justify-between items-center">
+          <div className="flex items-center gap-5">
+            <div className="relative group">
+              <div className="w-14 h-14 bg-slate-900 rounded-[1.25rem] flex items-center justify-center text-white shadow-lg transition-transform group-hover:scale-105">
+                <Database size={28} />
+              </div>
+              <div className={`absolute -bottom-1 -right-1 w-5 h-5 rounded-full border-4 border-white ${getSyncColor()} ${syncStatus === 'connected' ? 'status-pulse' : ''}`}></div>
+            </div>
             <div>
-              <h1 className="text-xl font-bold text-slate-800">Shivas Beach Cabanas</h1>
-              <div className="flex items-center gap-2">
-                <button onClick={() => setIsHistoryOpen(true)} className="text-[10px] text-indigo-700 font-black uppercase tracking-tight flex items-center gap-1 hover:underline">
-                  <Calendar size={10} /> {displayedData.date} {selectedHistoryDate && "(History)"}
-                </button>
-                {syncStatus !== 'idle' && (
-                  <div className="flex items-center gap-1 px-1.5 py-0.5 bg-green-100 text-green-700 text-[9px] font-black uppercase rounded-full animate-pulse-green">
-                    <Wifi size={8} /> Live Sync
-                  </div>
-                )}
+              <h1 className="text-2xl font-black text-slate-900 tracking-tight leading-none mb-1.5">SBC <span className="text-indigo-600">Vault</span></h1>
+              <div className="flex items-center gap-3">
+                <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-widest">
+                  {syncStatus === 'error' ? 'Key Error' : syncStatus}
+                </span>
+                <span className="w-1 h-1 rounded-full bg-slate-300"></span>
+                <span className="text-[10px] font-black text-indigo-600 uppercase tracking-widest">{displayedData.date}</span>
               </div>
             </div>
           </div>
 
           <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2">
-               <button onClick={() => setIsHistoryOpen(true)} className="p-2 text-slate-700 hover:text-indigo-600 bg-slate-100 rounded-lg transition-colors"><History size={20} /></button>
-               <button onClick={() => setIsSyncModalOpen(true)} className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border text-xs font-black ${syncStatus !== 'idle' ? 'bg-green-50 text-green-700 border-green-200' : 'bg-slate-50 text-slate-700 border-slate-200'}`}>
-                 <Wifi size={14} /> {syncStatus === 'hosting' ? `${connections.length} Mobiles` : syncStatus === 'connected' ? 'Connected' : 'Sync'}
-               </button>
+            <div className="hidden sm:flex bg-slate-100 p-1.5 rounded-2xl">
+              <button onClick={() => setDeviceType('laptop')} className={`p-2.5 rounded-xl transition-all ${deviceType === 'laptop' ? 'bg-white shadow-md text-indigo-600 scale-105' : 'text-slate-400 opacity-50'}`}><Monitor size={20} /></button>
+              <button onClick={() => setDeviceType('mobile')} className={`p-2.5 rounded-xl transition-all ${deviceType === 'mobile' ? 'bg-white shadow-md text-indigo-600 scale-105' : 'text-slate-400 opacity-50'}`}><Smartphone size={20} /></button>
             </div>
-
-            <div className="flex bg-slate-100 p-1 rounded-lg">
-              <button onClick={() => setDeviceType('laptop')} className={`p-1.5 rounded-md transition-all ${deviceType === 'laptop' ? 'bg-white shadow text-indigo-600' : 'text-slate-500'}`}><Monitor size={18} /></button>
-              <button onClick={() => setDeviceType('mobile')} className={`p-1.5 rounded-md transition-all ${deviceType === 'mobile' ? 'bg-white shadow text-indigo-600' : 'text-slate-500'}`}><Smartphone size={18} /></button>
-            </div>
-
-            {!isViewOnly && (
-              <button onClick={handleDayEnd} className="flex items-center gap-2 text-sm font-black text-white bg-red-600 hover:bg-red-700 px-4 py-1.5 rounded-lg shadow-md transition-all">
-                <RefreshCw size={14} /> Day End
-              </button>
-            )}
-            {selectedHistoryDate && (
-              <button onClick={() => setSelectedHistoryDate(null)} className="flex items-center gap-2 text-sm font-black text-indigo-700 bg-indigo-50 px-4 py-1.5 rounded-lg border border-indigo-200">
-                <ChevronLeft size={14} /> Back to Live
+            
+            <button onClick={() => setIsSyncModalOpen(true)} className="p-3.5 bg-white border border-slate-100 text-slate-600 hover:bg-slate-50 rounded-2xl transition-all shadow-sm hover:shadow-md relative group">
+              <Settings size={22} className="group-hover:rotate-45 transition-transform" />
+              {syncStatus !== 'connected' && <div className="absolute top-0 right-0 w-3 h-3 bg-rose-500 rounded-full border-2 border-white animate-pulse"></div>}
+            </button>
+            
+            {!isViewOnly && deviceType === 'laptop' && (
+              <button onClick={handleDayEnd} className="bg-rose-500 text-white hover:bg-rose-600 px-6 py-3.5 rounded-2xl font-bold text-sm flex items-center gap-2 shadow-lg shadow-rose-100 transition-all active:scale-95">
+                <Zap size={18} fill="currentColor" /> Close Day
               </button>
             )}
           </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-7xl mx-auto w-full p-4 md:p-6 space-y-8 pb-24">
-        
-        {/* Google Finance Rates */}
-        <div className="flex gap-3 overflow-x-auto pb-2 custom-scrollbar">
-           <div className="flex-shrink-0 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm min-w-[160px]">
-              <div className="flex items-center justify-between mb-1">
-                <div className="text-[10px] text-slate-500 font-black uppercase tracking-widest">USD TO LKR</div>
-                <TrendingUp size={12} className="text-green-500" />
-              </div>
-              <div className="text-2xl font-black text-black leading-none">Rs. {exchangeRates?.usdToLkr || '---'}</div>
-           </div>
-           <div className="flex-shrink-0 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm min-w-[160px]">
-              <div className="flex items-center justify-between mb-1">
-                <div className="text-[10px] text-slate-500 font-black uppercase tracking-widest">EUR TO LKR</div>
-                <TrendingUp size={12} className="text-green-500" />
-              </div>
-              <div className="text-2xl font-black text-black leading-none">Rs. {exchangeRates?.eurToLkr || '---'}</div>
-           </div>
-        </div>
-
-        {selectedHistoryDate && (
-          <div className="bg-amber-50 border border-amber-200 p-4 rounded-2xl flex items-center gap-3 text-black font-black text-sm shadow-sm">
-            <Lock size={18} className="text-amber-600" /> Viewing history record for {selectedHistoryDate}. Data is read-only.
-          </div>
-        )}
-
-        {/* Section 1: Out Party Section */}
-        <section className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-          <div className="p-4 bg-slate-50 border-b border-slate-200 flex justify-between items-center">
-            <h2 className="font-black text-black flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-orange-500"></span> Out Party Section
-            </h2>
-            {!isViewOnly && (
-              <button onClick={() => setState(prev => ({ ...prev, outPartyEntries: [...prev.outPartyEntries, { id: crypto.randomUUID(), date: prev.currentDate, cash: 0, card: 0, paypal: 0 }] }))} className="text-xs font-black text-indigo-700 hover:text-indigo-800 flex items-center gap-1">
-                <PlusCircle size={14} /> Add Entry
-              </button>
-            )}
-          </div>
-          <div className="overflow-x-auto custom-scrollbar">
-            <table className="w-full text-left">
-              <thead className="bg-slate-100 text-[10px] uppercase tracking-widest font-black text-slate-600 border-b border-slate-200">
-                <tr><th className="px-4 py-3 min-w-[120px]">Date</th><th className="px-4 py-3">Cash (Rs.)</th><th className="px-4 py-3">Card (Rs.)</th><th className="px-4 py-3">PayPal (Rs.)</th>{!isViewOnly && <th className="px-4 py-3 w-10"></th>}</tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {displayedData.outPartyEntries.map(entry => (
-                  <tr key={entry.id} className="hover:bg-slate-50/50">
-                    <td className="px-4 py-2"><input type="date" value={entry.date} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'date', e.target.value)} className="w-full bg-transparent border-none focus:ring-0 text-sm font-black text-black" /></td>
-                    <td className="px-4 py-2"><input type="number" value={entry.cash || ''} disabled={isViewOnly} placeholder="0" onChange={e => updateOutParty(entry.id, 'cash', Number(e.target.value))} className="w-full bg-blue-50/50 px-2 py-1 rounded text-sm font-black text-black placeholder:text-slate-400" /></td>
-                    <td className="px-4 py-2"><input type="number" value={entry.card || ''} disabled={isViewOnly} placeholder="0" onChange={e => updateOutParty(entry.id, 'card', Number(e.target.value))} className="w-full bg-yellow-50 px-2 py-1 rounded text-sm font-black text-black placeholder:text-slate-400" /></td>
-                    <td className="px-4 py-2"><input type="number" value={entry.paypal || ''} disabled={isViewOnly} placeholder="0" onChange={e => updateOutParty(entry.id, 'paypal', Number(e.target.value))} className="w-full bg-purple-50 px-2 py-1 rounded text-sm font-black text-black placeholder:text-slate-400" /></td>
-                    {!isViewOnly && <td className="px-4 py-2"><button onClick={() => setState(prev => ({ ...prev, outPartyEntries: prev.outPartyEntries.filter(e => e.id !== entry.id) }))} className="text-red-500 hover:text-red-700"><Trash2 size={16} /></button></td>}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </section>
-
-        {/* Section 2: Cash Book Section */}
-        <section className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-          <div className="p-4 bg-slate-50 border-b border-slate-200 flex justify-between items-center">
-            <h2 className="font-black text-black flex items-center gap-2"><span className="w-2 h-2 rounded-full bg-blue-500"></span> Cash Book Section</h2>
-            <div className="text-xs font-black text-black bg-white px-2 py-1 rounded border border-slate-300">Opening: Rs. {displayedData.openingBalance.toLocaleString()}</div>
-          </div>
-          <div className="overflow-x-auto custom-scrollbar">
-            <table className="w-full text-left">
-              <thead className="bg-slate-100 text-[10px] uppercase tracking-widest font-black text-slate-600 border-b border-slate-200">
-                <tr><th className="px-4 py-3">Date</th><th className="px-4 py-3 w-14">Crd</th><th className="px-4 py-3 w-14">Ppl</th><th className="px-4 py-3 w-16">Rm</th><th className="px-4 py-3 min-w-[200px]">Description</th><th className="px-4 py-3">In (Rs.)</th><th className="px-4 py-3">Out (Rs.)</th>{!isViewOnly && <th className="px-4 py-3 w-10"></th>}</tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-sm">
-                {displayedData.section2Entries.map(entry => (
-                  <tr key={entry.id} className={`${entry.isCard ? 'bg-yellow-50/40' : entry.isPayPal ? 'bg-purple-50/40' : ''}`}>
-                    <td className="px-4 py-2 text-xs font-black text-black">{entry.date}</td>
-                    <td className="px-4 py-2 text-center"><input type="checkbox" checked={entry.isCard} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'isCard', e.target.checked)} className="w-4 h-4 rounded text-indigo-600" /></td>
-                    <td className="px-4 py-2 text-center"><input type="checkbox" checked={entry.isPayPal} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'isPayPal', e.target.checked)} className="w-4 h-4 rounded text-indigo-600" /></td>
-                    <td className="px-4 py-2"><input type="text" value={entry.roomNo} disabled={isViewOnly} placeholder="Rm" onChange={e => updateSection2(entry.id, 'roomNo', e.target.value)} className="w-full bg-transparent border-none font-black text-black placeholder:text-slate-400" /></td>
-                    <td className="px-4 py-2"><input type="text" value={entry.description} disabled={isViewOnly} placeholder="Details" onChange={e => updateSection2(entry.id, 'description', e.target.value)} className="w-full bg-transparent border-none font-black text-black placeholder:text-slate-400" /></td>
-                    <td className="px-4 py-2"><input type="number" value={entry.cashIn || ''} disabled={isViewOnly} placeholder="0" onChange={e => updateSection2(entry.id, 'cashIn', Number(e.target.value))} className="w-full bg-green-50 px-1 rounded font-black text-black placeholder:text-slate-500" /></td>
-                    <td className="px-4 py-2"><input type="number" value={entry.cashOut || ''} disabled={isViewOnly} placeholder="0" onChange={e => updateSection2(entry.id, 'cashOut', Number(e.target.value))} className="w-full bg-red-50 px-1 rounded font-black text-black placeholder:text-slate-500" /></td>
-                    {!isViewOnly && <td className="px-4 py-2"><button onClick={() => setState(prev => ({ ...prev, section2Entries: prev.section2Entries.filter(e => e.id !== entry.id) }))} className="text-red-400 hover:text-red-600"><Trash2 size={16} /></button></td>}
-                  </tr>
-                ))}
-              </tbody>
-              <tfoot className="bg-slate-50 font-black border-t-2 border-slate-200">
-                <tr><td colSpan={5} className="px-4 py-3 text-[10px] uppercase text-slate-500">Totals</td><td className="px-4 py-3 text-green-700">Rs. {displayedData.totals.totalCashIn.toLocaleString()}</td><td className="px-4 py-3 text-red-700">Rs. {displayedData.totals.totalCashOut.toLocaleString()}</td>{!isViewOnly && <td></td>}</tr>
-              </tfoot>
-            </table>
-          </div>
-          {!isViewOnly && (
-            <div className="p-4 bg-white border-t border-slate-100 flex justify-center">
-               <button onClick={() => setState(prev => ({ ...prev, section2Entries: [...prev.section2Entries, { id: crypto.randomUUID(), date: prev.currentDate, isCard: false, isPayPal: false, roomNo: '', description: '', cashIn: 0, cashOut: 0 }] }))} className="flex items-center gap-2 text-indigo-700 font-black text-sm hover:bg-indigo-50 px-4 py-2 rounded-xl transition-colors"><PlusCircle size={18} /> New Entry</button>
-            </div>
-          )}
-        </section>
-
-        {/* Dashboard */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-           <div className="bg-white p-6 rounded-3xl shadow-sm border border-slate-200">
-             <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Combined Cards</div>
-             <div className="text-3xl font-black text-black">Rs. {displayedData.totals.combinedCard.toLocaleString()}</div>
-           </div>
-           <div className="bg-white p-6 rounded-3xl shadow-sm border border-slate-200">
-             <div className="text-[10px] font-black text-slate-500 uppercase tracking-widest mb-1">Combined PayPal</div>
-             <div className="text-3xl font-black text-black">Rs. {displayedData.totals.combinedPayPal.toLocaleString()}</div>
-           </div>
-           <div className="bg-indigo-700 p-6 rounded-3xl shadow-xl shadow-indigo-100 text-white flex flex-col justify-between">
-             <div className="text-[10px] font-black text-indigo-100 uppercase tracking-widest mb-1">Final Drawer Balance</div>
-             <div className="text-4xl font-black">Rs. {displayedData.totals.drawerBalance.toLocaleString()}</div>
-           </div>
-        </div>
-      </main>
-
-      {syncStatus === 'connected' && (
-        <div className="fixed bottom-24 sm:bottom-6 left-1/2 -translate-x-1/2 px-6 py-2 bg-green-700 text-white rounded-full shadow-2xl flex items-center gap-2 font-black text-sm animate-bounce z-[60]">
-          <Zap size={16} /> Live Linked to Laptop
+      {errorMessage && (
+        <div className="bg-rose-50 border-b border-rose-100 px-4 py-3 flex items-center justify-center gap-3 animate-in slide-in-from-top duration-300">
+          <AlertCircle size={18} className="text-rose-600" />
+          <p className="text-sm font-bold text-rose-700">{errorMessage}</p>
+          <button onClick={() => setIsSyncModalOpen(true)} className="text-xs font-black uppercase tracking-widest text-rose-800 underline">Change Key</button>
         </div>
       )}
 
-      <footer className="bg-white border-t border-slate-200 p-4 mt-auto">
-        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row justify-between items-center gap-2 text-[10px] text-slate-500 font-black uppercase tracking-wider">
-          <div className="flex items-center gap-2 text-black"><FileText size={12} /> Shivas Beach Cabanas Management</div>
-          <div className="flex gap-4">
-            <span className="flex items-center gap-1"><div className="w-2 h-2 rounded-full bg-green-500"></div> System Online</span>
-            <span className="text-black font-black">v1.3.1 - Enhanced Visibility</span>
+      <main className="flex-1 max-w-7xl mx-auto w-full p-4 md:p-10 space-y-10 pb-36">
+        
+        {/* Market Rates Widget */}
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
+          <div className="md:col-span-2 bg-gradient-to-br from-slate-900 to-indigo-950 p-8 rounded-[2.5rem] shadow-2xl shadow-indigo-100 text-white flex justify-between items-center relative overflow-hidden group">
+            <div className="absolute top-0 right-0 w-40 h-40 bg-white/5 rounded-full -mr-20 -mt-20 group-hover:scale-110 transition-transform duration-700"></div>
+            <div>
+              <div className="flex items-center gap-2 mb-2 opacity-60">
+                <ShieldCheck size={14} className="text-indigo-400" />
+                <span className="text-[10px] font-black uppercase tracking-[0.2em]">Net Drawer Balance</span>
+              </div>
+              <div className="text-4xl font-black tracking-tight">Rs. {displayedData.totals.drawerBalance.toLocaleString()}</div>
+            </div>
+            <div className="p-5 bg-white/10 backdrop-blur-md rounded-3xl border border-white/10 shadow-lg">
+              <Zap size={28} className="text-yellow-400" />
+            </div>
+          </div>
+          
+          <div className="bg-white p-7 rounded-[2rem] border border-slate-100 card-shadow flex flex-col justify-between hover:translate-y-[-4px] transition-transform">
+            <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-4">USD to LKR</span>
+            <div className="flex items-end justify-between">
+              <span className="text-2xl font-black text-slate-900 leading-none">Rs. {exchangeRates?.usdToLkr || '---'}</span>
+              <div className="w-10 h-10 bg-emerald-50 text-emerald-600 rounded-2xl flex items-center justify-center"><TrendingUp size={20} /></div>
+            </div>
+          </div>
+          
+          <div className="bg-white p-7 rounded-[2rem] border border-slate-100 card-shadow flex flex-col justify-between hover:translate-y-[-4px] transition-transform">
+            <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-4">EUR to LKR</span>
+            <div className="flex items-end justify-between">
+              <span className="text-2xl font-black text-slate-900 leading-none">Rs. {exchangeRates?.eurToLkr || '---'}</span>
+              <div className="w-10 h-10 bg-emerald-50 text-emerald-600 rounded-2xl flex items-center justify-center"><TrendingUp size={20} /></div>
+            </div>
+          </div>
+        </div>
+
+        {selectedHistoryDate && (
+          <div className="bg-indigo-600 p-5 rounded-[2rem] flex items-center justify-between text-white shadow-xl shadow-indigo-100 animate-in slide-in-from-left duration-500">
+            <div className="flex items-center gap-5">
+              <div className="w-14 h-14 bg-white/20 backdrop-blur-md rounded-2xl flex items-center justify-center"><History size={28} /></div>
+              <div>
+                <span className="text-[10px] font-black text-indigo-200 uppercase tracking-[0.2em] mb-1 block">Browsing Archive</span>
+                <p className="text-2xl font-black tracking-tight leading-none">{selectedHistoryDate}</p>
+              </div>
+            </div>
+            <button onClick={() => setSelectedHistoryDate(null)} className="px-6 py-3 bg-white text-indigo-600 rounded-2xl font-black text-sm shadow-xl active:scale-95 transition-all">Return to Live</button>
+          </div>
+        )}
+
+        <div className={`grid grid-cols-1 ${deviceType === 'laptop' ? 'lg:grid-cols-12' : ''} gap-10`}>
+          
+          {/* Main Entries Area */}
+          <div className={`${deviceType === 'laptop' ? 'lg:col-span-9' : ''} space-y-10`}>
+            
+            {/* Out Party Section */}
+            <section className="bg-white rounded-[2.5rem] shadow-sm border border-slate-100 overflow-hidden">
+              <div className="px-8 py-6 border-b border-slate-50 flex justify-between items-center bg-[#fcfdfe]">
+                <div className="flex items-center gap-3">
+                  <div className="w-2.5 h-2.5 rounded-full bg-orange-500 shadow-lg shadow-orange-200"></div>
+                  <h2 className="font-black text-slate-900 tracking-tight text-xl">Out-Party Log</h2>
+                </div>
+                {!isViewOnly && (
+                  <button 
+                    onClick={() => setState(prev => ({ ...prev, outPartyEntries: [...prev.outPartyEntries, { id: crypto.randomUUID(), date: prev.currentDate, cash: 0, card: 0, paypal: 0 }] }))}
+                    className="group p-3 bg-slate-900 text-white rounded-2xl hover:bg-black transition-all shadow-lg active:scale-90"
+                  >
+                    <PlusCircle size={22} className="group-hover:rotate-90 transition-transform" />
+                  </button>
+                )}
+              </div>
+              <div className="overflow-x-auto custom-scrollbar">
+                <table className="w-full">
+                  <thead>
+                    <tr className="text-[10px] font-black uppercase text-slate-400 border-b border-slate-50 bg-[#fafbfc]/50">
+                      <th className="px-8 py-5 text-left tracking-widest">Date</th>
+                      <th className="px-8 py-5 text-left tracking-widest">Cash</th>
+                      <th className="px-8 py-5 text-left tracking-widest">Card</th>
+                      <th className="px-8 py-5 text-left tracking-widest">PayPal</th>
+                      {!isViewOnly && <th className="px-8 py-5"></th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-50">
+                    {displayedData.outPartyEntries.map(entry => (
+                      <tr key={entry.id} className="group hover:bg-slate-50/50 transition-colors">
+                        <td className="px-8 py-5"><input type="date" value={entry.date} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'date', e.target.value)} className="bg-transparent font-black text-slate-700 outline-none w-36" /></td>
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cash || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'cash', Number(e.target.value))} className="w-28 px-4 py-3 bg-slate-100 rounded-xl font-bold text-slate-900 outline-none focus:bg-white focus:ring-2 ring-indigo-100" /></td>
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.card || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'card', Number(e.target.value))} className="w-28 px-4 py-3 bg-orange-50/80 rounded-xl font-bold text-orange-700 outline-none focus:bg-white focus:ring-2 ring-orange-100" /></td>
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.paypal || ''} disabled={isViewOnly} onChange={e => updateOutParty(entry.id, 'paypal', Number(e.target.value))} className="w-28 px-4 py-3 bg-indigo-50/80 rounded-xl font-bold text-indigo-700 outline-none focus:bg-white focus:ring-2 ring-indigo-100" /></td>
+                        {!isViewOnly && <td className="px-8 py-5 text-center"><button onClick={() => setState(prev => ({ ...prev, outPartyEntries: prev.outPartyEntries.filter(e => e.id !== entry.id) }))} className="p-3 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-all"><Trash2 size={18} /></button></td>}
+                      </tr>
+                    ))}
+                    {displayedData.outPartyEntries.length === 0 && (
+                      <tr><td colSpan={5} className="px-8 py-16 text-center text-slate-300 font-bold uppercase tracking-[0.2em] text-xs">No entries for today</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {/* Cash Book Section */}
+            <section className="bg-white rounded-[2.5rem] shadow-sm border border-slate-100 overflow-hidden">
+              <div className="px-8 py-6 border-b border-slate-50 flex justify-between items-center bg-[#fcfdfe]">
+                <div className="flex items-center gap-3">
+                  <div className="w-2.5 h-2.5 rounded-full bg-indigo-600 shadow-lg shadow-indigo-200"></div>
+                  <h2 className="font-black text-slate-900 tracking-tight text-xl">Daily Ledger</h2>
+                </div>
+                <div className="px-5 py-2.5 bg-white border border-slate-200 rounded-2xl shadow-sm flex items-center gap-3">
+                  <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest border-r border-slate-100 pr-3">Opening</span>
+                  <span className="text-base font-black text-slate-900">Rs. {displayedData.openingBalance.toLocaleString()}</span>
+                </div>
+              </div>
+              <div className="overflow-x-auto custom-scrollbar">
+                <table className="w-full">
+                  <thead>
+                    <tr className="text-[10px] font-black uppercase text-slate-400 border-b border-slate-50 bg-[#fafbfc]/50">
+                      <th className="px-8 py-5 text-left tracking-widest">RM</th>
+                      <th className="px-8 py-5 text-left tracking-widest">Description</th>
+                      <th className="px-8 py-5 text-left tracking-widest">IN (+)</th>
+                      <th className="px-8 py-5 text-left tracking-widest">OUT (-)</th>
+                      <th className="px-8 py-5 text-center tracking-widest">TYPE</th>
+                      {!isViewOnly && <th className="px-8 py-5"></th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-50">
+                    {displayedData.section2Entries.map(entry => (
+                      <tr key={entry.id} className={`group transition-colors ${entry.isCard ? 'bg-orange-50/30' : entry.isPayPal ? 'bg-indigo-50/30' : ''}`}>
+                        <td className="px-8 py-5"><input type="text" placeholder="#" value={entry.roomNo} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'roomNo', e.target.value)} className="w-14 bg-transparent font-black text-slate-900 outline-none placeholder:text-slate-300" /></td>
+                        <td className="px-8 py-5"><input type="text" placeholder="Entry details..." value={entry.description} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'description', e.target.value)} className="w-full min-w-[250px] bg-transparent font-medium text-slate-600 outline-none placeholder:text-slate-300" /></td>
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cashIn || ''} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'cashIn', Number(e.target.value))} className="w-32 px-4 py-3 bg-emerald-50 rounded-xl font-bold text-emerald-700 outline-none focus:bg-white focus:ring-2 ring-emerald-100" /></td>
+                        <td className="px-8 py-5"><input type="number" placeholder="0" value={entry.cashOut || ''} disabled={isViewOnly} onChange={e => updateSection2(entry.id, 'cashOut', Number(e.target.value))} className="w-32 px-4 py-3 bg-rose-50 rounded-xl font-bold text-rose-700 outline-none focus:bg-white focus:ring-2 ring-rose-100" /></td>
+                        <td className="px-8 py-5">
+                           <div className="flex justify-center gap-2">
+                              <button onClick={() => !isViewOnly && updateSection2(entry.id, 'isCard', !entry.isCard)} className={`w-10 h-10 rounded-xl flex items-center justify-center font-black transition-all ${entry.isCard ? 'bg-orange-500 text-white shadow-lg' : 'bg-slate-100 text-slate-400 opacity-50'}`}>C</button>
+                              <button onClick={() => !isViewOnly && updateSection2(entry.id, 'isPayPal', !entry.isPayPal)} className={`w-10 h-10 rounded-xl flex items-center justify-center font-black transition-all ${entry.isPayPal ? 'bg-indigo-600 text-white shadow-lg' : 'bg-slate-100 text-slate-400 opacity-50'}`}>P</button>
+                           </div>
+                        </td>
+                        {!isViewOnly && <td className="px-8 py-5 text-center"><button onClick={() => setState(prev => ({ ...prev, section2Entries: prev.section2Entries.filter(e => e.id !== entry.id) }))} className="p-3 text-slate-300 hover:text-rose-500 hover:bg-rose-50 rounded-xl transition-all"><Trash2 size={18} /></button></td>}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {!isViewOnly && (
+                <div className="p-10 flex justify-center bg-[#fafbfc]/30">
+                  <button 
+                    onClick={() => setState(prev => ({ ...prev, section2Entries: [...prev.section2Entries, { id: crypto.randomUUID(), date: prev.currentDate, isCard: false, isPayPal: false, roomNo: '', description: '', cashIn: 0, cashOut: 0 }] }))}
+                    className="flex items-center gap-4 px-10 py-5 bg-white border border-slate-200 rounded-3xl font-black text-slate-900 shadow-sm hover:shadow-xl hover:-translate-y-1 transition-all active:scale-95 group"
+                  >
+                    <PlusCircle size={24} className="text-indigo-600" /> Add New Ledger Entry
+                  </button>
+                </div>
+              )}
+            </section>
+          </div>
+
+          {/* Sidebar Area */}
+          <div className={`${deviceType === 'laptop' ? 'lg:col-span-3' : ''} space-y-10`}>
+            
+            <div className="bg-white p-8 rounded-[2.5rem] border border-slate-100 card-shadow">
+              <h3 className="font-black text-slate-900 mb-6 flex items-center gap-3 text-lg"><LayoutDashboard size={22} className="text-indigo-600" /> Analytics</h3>
+              <div className="space-y-6">
+                <div className="p-6 bg-emerald-50/50 rounded-3xl border border-emerald-100">
+                   <div className="flex justify-between items-center mb-1">
+                      <span className="text-[10px] font-black text-emerald-600 uppercase tracking-widest">Total Inflow</span>
+                      <ArrowUpCircle size={16} className="text-emerald-500" />
+                   </div>
+                   <p className="text-2xl font-black text-emerald-950">Rs. {displayedData.totals.totalCashIn.toLocaleString()}</p>
+                </div>
+                
+                <div className="p-6 bg-rose-50/50 rounded-3xl border border-rose-100">
+                   <div className="flex justify-between items-center mb-1">
+                      <span className="text-[10px] font-black text-rose-600 uppercase tracking-widest">Total Outflow</span>
+                      <ArrowDownCircle size={16} className="text-rose-500" />
+                   </div>
+                   <p className="text-2xl font-black text-rose-950">Rs. {displayedData.totals.totalCashOut.toLocaleString()}</p>
+                </div>
+
+                <div className="h-px bg-slate-100 my-4"></div>
+
+                <div className="p-6 bg-orange-50/50 rounded-3xl border border-orange-100">
+                  <span className="text-[10px] font-black text-orange-600 uppercase tracking-widest block mb-1">Digital: Combined Cards</span>
+                  <p className="text-xl font-black text-orange-950">Rs. {displayedData.totals.combinedCard.toLocaleString()}</p>
+                </div>
+                <div className="p-6 bg-indigo-50/50 rounded-3xl border border-indigo-100">
+                  <span className="text-[10px] font-black text-indigo-600 uppercase tracking-widest block mb-1">Digital: Combined PayPal</span>
+                  <p className="text-xl font-black text-indigo-950">Rs. {displayedData.totals.combinedPayPal.toLocaleString()}</p>
+                </div>
+              </div>
+            </div>
+
+            <div className="bg-white p-8 rounded-[2.5rem] border border-slate-100 card-shadow">
+              <div className="flex justify-between items-center mb-6">
+                <h3 className="font-black text-slate-900 flex items-center gap-3 text-lg"><History size={22} className="text-indigo-600" /> Archive</h3>
+                <span className="text-[10px] font-black bg-slate-100 text-slate-500 px-3 py-1 rounded-full">{state.history.length}</span>
+              </div>
+              <div className="space-y-3 max-h-[400px] overflow-y-auto custom-scrollbar pr-2">
+                {state.history.length === 0 ? (
+                  <div className="py-12 text-center">
+                    <History size={40} className="mx-auto text-slate-100 mb-4" />
+                    <p className="text-xs text-slate-300 font-bold uppercase tracking-widest">Vault is empty</p>
+                  </div>
+                ) : (
+                  state.history.map(record => (
+                    <button 
+                      key={record.date}
+                      onClick={() => setSelectedHistoryDate(record.date)}
+                      className={`w-full p-5 rounded-2xl border text-left transition-all group ${selectedHistoryDate === record.date ? 'bg-slate-900 border-slate-900 text-white shadow-xl translate-x-1' : 'bg-slate-50/50 border-transparent hover:border-slate-200 text-slate-600 hover:bg-white hover:translate-x-1'}`}
+                    >
+                      <div className="flex justify-between items-center mb-2">
+                        <span className="font-black text-sm">{record.date}</span>
+                        <ArrowRight size={16} className={`transition-transform group-hover:translate-x-1 ${selectedHistoryDate === record.date ? 'text-white' : 'text-slate-300'}`} />
+                      </div>
+                      <p className={`text-[10px] font-black tracking-widest uppercase ${selectedHistoryDate === record.date ? 'text-indigo-300' : 'text-slate-400'}`}>Rs. {record.closingBalance.toLocaleString()}</p>
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+
+          </div>
+        </div>
+      </main>
+
+      {/* Sync Status Banner for Mobile */}
+      {deviceType === 'mobile' && syncStatus === 'connected' && (
+        <div className="fixed bottom-28 left-1/2 -translate-x-1/2 px-8 py-4 bg-emerald-600 text-white rounded-[2rem] shadow-2xl flex items-center gap-3 font-black text-xs animate-bounce z-50 ring-4 ring-white">
+          <CloudSync size={20} /> LIVE CLOUD SYNC ACTIVE
+        </div>
+      )}
+
+      {/* Mobile Bottom Navigation */}
+      {deviceType === 'mobile' && (
+        <nav className="fixed bottom-0 left-0 right-0 glass border-t border-slate-200 px-8 py-6 flex justify-between items-center z-[100] pb-10">
+          <button 
+            onClick={() => { setSelectedHistoryDate(null); setActiveTab('entries'); }}
+            className={`flex flex-col items-center gap-1.5 transition-all ${activeTab === 'entries' && !selectedHistoryDate ? 'text-indigo-600 scale-110' : 'text-slate-300'}`}
+          >
+            <LayoutDashboard size={28} strokeWidth={2.5} />
+            <span className="text-[10px] font-black uppercase tracking-widest">Entries</span>
+          </button>
+          
+          <button 
+            onClick={() => handleDayEnd()}
+            className="w-20 h-20 bg-rose-500 rounded-[2.5rem] flex items-center justify-center text-white shadow-2xl shadow-rose-200 -mt-16 border-[6px] border-white active:scale-90 transition-all group"
+          >
+            <RefreshCcw size={32} strokeWidth={2.5} className="group-active:rotate-180 transition-transform duration-500" />
+          </button>
+          
+          <button 
+             onClick={() => { setActiveTab('history'); }}
+             className={`flex flex-col items-center gap-1.5 transition-all ${activeTab === 'history' ? 'text-indigo-600 scale-110' : 'text-slate-300'}`}
+          >
+            <History size={28} strokeWidth={2.5} />
+            <span className="text-[10px] font-black uppercase tracking-widest">Vault</span>
+          </button>
+        </nav>
+      )}
+
+      <footer className="bg-slate-50/50 border-t border-slate-100 p-8 mt-auto">
+        <div className="max-w-7xl mx-auto flex flex-col md:flex-row justify-between items-center gap-6">
+          <div className="flex items-center gap-3 text-slate-300 text-[10px] font-black uppercase tracking-[0.3em]">
+            <FileText size={16} /> Shivas Beach Cabanas Management
+          </div>
+          <div className="flex items-center gap-8">
+            <div className="flex items-center gap-2">
+              <div className={`w-2.5 h-2.5 rounded-full bg-emerald-500 status-pulse`}></div>
+              <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Secure Cloud Active</span>
+            </div>
+            <div className="text-[10px] font-black text-indigo-600 bg-white border border-slate-200 px-5 py-2 rounded-2xl shadow-sm">
+              SBC VAULT v3.2 PRO
+            </div>
           </div>
         </div>
       </footer>

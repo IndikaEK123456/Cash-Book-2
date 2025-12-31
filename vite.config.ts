@@ -6,7 +6,7 @@ export default defineConfig({
   define: {
     // Vite will replace these strings at build time
     'process.env.API_KEY': JSON.stringify(process.env.API_KEY || ''),
-    'global': 'window', // Fix for PeerJS
+    'global': 'window', // Important shim for PeerJS in browser
   },
   server: {
     port: 3000,
@@ -15,5 +15,6 @@ export default defineConfig({
     outDir: 'dist',
     target: 'esnext',
     sourcemap: false,
+    minify: 'terser',
   },
 });
